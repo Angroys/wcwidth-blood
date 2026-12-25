@@ -1,0 +1,218 @@
+/// What a person sees as one character (UAX #29).
+namespace wcwidthblood
+
+const G_CR: u32 = 1
+const G_LF: u32 = 2
+const G_CONTROL: u32 = 3
+const G_EXTEND: u32 = 4
+const G_ZWJ: u32 = 5
+const G_RI: u32 = 6
+const G_PREPEND: u32 = 7
+const G_SPACING: u32 = 8
+const G_L: u32 = 9
+const G_V: u32 = 10
+const G_T: u32 = 11
+const G_LV: u32 = 12
+const G_LVT: u32 = 13
+
+@inline priv fn gcb(p: u32) -> u32 { (p >> 9) & 15 }
+
+/// The end of the cluster that starts at `start`.
+priv fn cluster_end<T: Unit + std.Copy>(s: Str<T>, start: u64, end: u64) -> u64 needs { std.Unsafe } {
+    let i = start + 1
+    if i >= end { return end }
+    let c0 = at(s, start)
+    let c1 = at(s, i)
+    if c0 < 0x300 && c1 < 0x300 { return if c0 == 13 && c1 == 10 { i + 1 } else { i } }
+    let before = gcb(prop(c0))
+    let ris: u64 = if before == G_RI { 1 } else { 0 }
+    while i < end {
+        let p = prop(at(s, i))
+        let now = gcb(p)
+        if splits(s, start, i, before, now, p, ris) { return i }
+        ris = if now != G_RI { 0 } else if before == G_RI { ris + 1 } else { 1 }
+        before = now
+        i += 1
+    }
+    end
+}
+
+/// Whether a cluster ends before `i`, whose properties are `p`.
+priv fn splits<T: Unit + std.Copy>(
+    s: Str<T>, start: u64, i: u64, before: u32, now: u32, p: u32, ris: u64,
+) -> bool needs { std.Unsafe } {
+    if before == 0 && now == 0 && p & P_CONSONANT == 0 { return true }
+    if before == G_CR && now == G_LF { return false }
+    if before >= G_CR && before <= G_CONTROL { return true }
+    if now >= G_CR && now <= G_CONTROL { return true }
+    if before == G_L && (now == G_L || now == G_V || now == G_LV || now == G_LVT) { return false }
+    if (before == G_LV || before == G_V) && (now == G_V || now == G_T) { return false }
+    if (before == G_LVT || before == G_T) && now == G_T { return false }
+    if now == G_EXTEND || now == G_SPACING || before == G_PREPEND || now == G_ZWJ { return false }
+    if p & P_CONSONANT != 0 {
+        let j = i
+        while j > start && prop(at(s, j - 1)) & P_INCB_EXTEND != 0 { j -= 1 }
+        if j > start && prop(at(s, j - 1)) & P_LINKER != 0 { return false }
+    }
+    if before == G_ZWJ && p & P_PICT != 0 {
+        let j = i - 1
+        while j > start && gcb(prop(at(s, j - 1))) == G_EXTEND { j -= 1 }
+        if j > start && prop(at(s, j - 1)) & P_PICT != 0 { return false }
+    }
+    if before == G_RI && now == G_RI { return ris % 2 == 0 }
+    true
+}
+
+const SCAN: u64 = 16
+
+/// The last place before `pos` where a cluster starts whatever comes before it; else 0.
+priv fn certain<T: Unit + std.Copy>(s: Str<T>, pos: u64) -> u64 needs { std.Unsafe } {
+    let i = pos - 1
+    while i > 0 {
+        let p = prop(at(s, i))
+        if gcb(p) == 0 && p & (P_CONSONANT | P_PICT) == 0 && gcb(prop(at(s, i - 1))) != G_PREPEND { return i }
+        i -= 1
+    }
+    0
+}
+
+/// The start of the cluster that holds the character before `pos`, which is not 0.
+priv fn cluster_start<T: Unit + std.Copy>(s: Str<T>, pos0: u64) -> u64 needs { std.Unsafe } {
+    let pos = pos0
+    let c = at(s, pos - 1)
+    if c == 10 && pos >= 2 && at(s, pos - 2) == 13 { return pos - 2 }
+    if c < 128 {
+        if pos < 2 || c < 32 { return pos - 1 }
+        let b = at(s, pos - 2)
+        if b < 128 || gcb(prop(b)) != G_PREPEND || c == 127 { return pos - 1 }
+        pos -= 1
+    }
+    let safe = pos - 1
+    while safe > 0 {
+        let x = at(s, safe)
+        if x >= 32 && x < 127 {
+            while safe > 0 && gcb(prop(at(s, safe - 1))) == G_PREPEND { safe -= 1 }
+            break
+        }
+        if gcb(prop(x)) == G_CONTROL { break }
+        if pos - safe >= SCAN {
+            safe = certain(s, pos)
+            break
+        }
+        safe -= 1
+    }
+    let from = safe
+    let before = gcb(prop(at(s, safe)))
+    let ris: u64 = if before == G_RI { 1 } else { 0 }
+    for i in safe + 1..pos {
+        let p = prop(at(s, i))
+        let now = gcb(p)
+        if splits(s, 0, i, before, now, p, ris) {
+            from = i
+            ris = if now == G_RI { 1 } else { 0 }
+        } else { ris = if now != G_RI { 0 } else if before == G_RI { ris + 1 } else { 1 } }
+        before = now
+    }
+    from
+}
+
+// The iterators. An iterator object holds, after CPython's two words: the text, the position, the other end, and the
+// table of its function.
+
+const ITER_SIZE: u64 = 88
+priv fn text_in(w: std.ffi.MutPtr<u64>) -> Text needs { std.Unsafe } {
+    Text { kind: w.read_at(8), p: w.read_at(7), n: w.read_at(9), ascii: false }
+}
+
+/// `iter_graphemes(unistr, start, end)`, or the reverse with `name0` set.
+@export("wc_graphemes")
+pub fn wc_graphemes(a: Api, args: u64, n: u64, names: u64) -> u64 { provide { std.Unsafe } { provide { Py } {
+    let g = collect(a, args, n, names, 3)
+    let t = text_of(a, g.v[0])
+    let good = g.good && t.kind != 0
+    let start = read_int(a, g.v[1], 0, mut good)
+    let end = if g.v[2] == a.none { t.n.to_i64() } else { read_int(a, g.v[2], t.n.to_i64(), mut good) }
+    if !good { return ask_twin(a, args, n, names) }
+    let from = if start < 0 { 0 } else { start.to_u64() }
+    let to = if end < 0 { 0 } else if end.to_u64() > t.n { t.n } else { end.to_u64() }
+    if from > to { from = to }
+    let o = Py.make(a.malloc, ITER_SIZE)
+    if o == 0 || Py.init(a.init, o, if a.name0 == 0 { a.t_iter } else { a.t_back }) == 0 { return 0 }
+    let w = std.ffi.MutPtr.from_raw<u64>(o)
+    w.write_at(2, given(a, g.v[0]))
+    w.write_at(3, if a.name0 == 0 { from } else { to })
+    w.write_at(4, if a.name0 == 0 { to } else { from })
+    w.write_at(5, a.itself)
+    w.write_at(6, a.substring)
+    w.write_at(7, t.p)
+    w.write_at(8, t.kind)
+    w.write_at(9, t.n)
+    o
+} } }
+
+priv fn cluster_end_of(t: Text, from: u64, to: u64) -> u64 needs { std.Unsafe } {
+    if t.kind == 1 { cluster_end(narrow(t), from, to) } else if t.kind == 2 { cluster_end(middle(t), from, to) }
+        else { cluster_end(broad(t), from, to) }
+}
+priv fn cluster_start_of(t: Text, pos: u64) -> u64 needs { std.Unsafe } {
+    if t.kind == 1 { cluster_start(narrow(t), pos) } else if t.kind == 2 { cluster_start(middle(t), pos) }
+        else { cluster_start(broad(t), pos) }
+}
+
+/// The next cluster. An iterator at its end lets go of the text.
+@export("wc_iter_next")
+pub fn wc_iter_next(o: u64) -> u64 { provide { std.Unsafe } { provide { Py } {
+    let w = std.ffi.MutPtr.from_raw<u64>(o)
+    let s = w.read_at(2)
+    if s == 0 { return 0 }
+    let from = w.read_at(3)
+    let to = w.read_at(4)
+    if from >= to {
+        let a = std.ffi.Ptr.from_raw<Api>(w.read_at(5)).read()
+        w.write_at(2, 0)
+        Py.on(a.decref, s)
+        return 0
+    }
+    let next = cluster_end_of(text_in(w), from, to)
+    w.write_at(3, next)
+    Py.substring(w.read_at(6), s, from, next)
+} } }
+
+@export("wc_iter_previous")
+pub fn wc_iter_previous(o: u64) -> u64 { provide { std.Unsafe } { provide { Py } {
+    let w = std.ffi.MutPtr.from_raw<u64>(o)
+    let s = w.read_at(2)
+    if s == 0 { return 0 }
+    let from = w.read_at(3)
+    let low = w.read_at(4)
+    let next = if from > low { cluster_start_of(text_in(w), from) } else { 0 }
+    if from <= low || next < low {
+        let a = std.ffi.Ptr.from_raw<Api>(w.read_at(5)).read()
+        w.write_at(2, 0)
+        Py.on(a.decref, s)
+        return 0
+    }
+    w.write_at(3, next)
+    Py.substring(w.read_at(6), s, next, from)
+} } }
+
+@export("wc_iter_free")
+pub fn wc_iter_free(o: u64) { provide { std.Unsafe } { provide { Py } {
+    let a = std.ffi.Ptr.from_raw<Api>(word(o, 5)).read()
+    let kind = word(o, 1)
+    if word(o, 2) != 0 { Py.on(a.decref, word(o, 2)) }
+    Py.on(a.free, o)
+    Py.on(a.decref, kind)
+} } }
+
+/// `grapheme_boundary_before(unistr, pos)`
+@export("wc_boundary")
+pub fn wc_boundary(a: Api, args: u64, n: u64, names: u64) -> u64 { provide { std.Unsafe } { provide { Py } {
+    let g = collect(a, args, n, names, 2)
+    let t = text_of(a, g.v[0])
+    let good = g.good && t.kind != 0 && g.v[1] != 0
+    let pos = read_int(a, g.v[1], 0, mut good)
+    if !good { return ask_twin(a, args, n, names) }
+    if pos <= 0 || t.n == 0 { return number_out(a, 0) }
+    number_out(a, cluster_start_of(t, if pos.to_u64() > t.n { t.n } else { pos.to_u64() }).to_i64())
+} } }

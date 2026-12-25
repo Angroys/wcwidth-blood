@@ -1,0 +1,166 @@
+/// The width of a string of printable characters: `wcswidth` and `wcstwidth`.
+namespace wcwidthblood
+
+/// The end of an emoji sequence joined with U+200D that starts at `start`.
+priv fn joined_end<T: Unit + std.Copy>(s: Str<T>, start: u64, end: u64) -> u64 needs { std.Unsafe } {
+    let i = start + 1
+    while i < end && gcb(prop(at(s, i))) == G_EXTEND { i += 1 }
+    while i < end && at(s, i) == 0x200D {
+        i += 1
+        if i < end && prop(at(s, i)) & P_EMOJI != 0 {
+            i += 1
+            while i < end && gcb(prop(at(s, i))) == G_EXTEND { i += 1 }
+        } else { break }
+    }
+    i
+}
+
+/// The columns `s` takes, or -1 when it holds a control character.
+priv fn measure<T: Unit + std.Copy>(s: Str<T>, wide: bool, term: u64) -> i64 needs { std.Unsafe } {
+    let end = s.n
+    let set = cluster_set(term)
+    let total: i64 = 0
+    let i: u64 = 0
+    // The last character that took columns: whether a selector or a mark can still change it.
+    let open = false
+    let last_at: u64 = 0
+    let last: u32 = OUT
+    let last_w: i64 = 0
+    let virama = false
+    let lone_ri = false
+    let cluster: i64 = 0
+    let began = false
+    let begin: u64 = 0
+    let before: i64 = 0
+    while i < end {
+        let c = at(s, i)
+        let p = prop(c)
+        let ri_before = lone_ri
+        lone_ri = false
+        if p & P_SPECIAL != 0 {
+            if c == 0x200D {
+                if virama {
+                    i += 1
+                } else if i + 1 < end {
+                    if set != 255 && open && prop(last) & P_EMOJI != 0 {
+                        let to = joined_end(s, last_at, end)
+                        let w = cluster_width(s, last_at, to, set)
+                        if w >= 0 {
+                            total += w - last_w
+                            open = false
+                            last = OUT
+                            last_w = 0
+                            began = false
+                            i = to
+                            continue
+                        }
+                    }
+                    last_w = 0
+                    i += 2
+                } else { i += 1 }
+                continue
+            }
+            if c == 0xFE0F || c == 0xFE0E {
+                if open {
+                    if c == 0xFE0F {
+                        if !over(term, VS16_NARROWER, last) && prop(last) & P_VS16 != 0 { cluster = 2 }
+                    } else if prop(last) & P_VS15 != 0 && last_w == 2 && !over(term, VS15_WIDER, last) {
+                        total -= 1
+                    }
+                    open = false
+                    i += 1
+                    continue
+                }
+            } else if c < 0x1F200 {
+                lone_ri = !ri_before
+                if ri_before && !over(term, NARROWER, c) {
+                    last = c
+                    i += 1
+                    continue
+                }
+            } else if last != OUT && prop(last) & P_EMOJI != 0 {
+                i += 1
+                continue
+            }
+        }
+        let w = char_width(p, wide)
+        if w < 0 { return -1 }
+        // Most text: characters with a width that nothing here changes, one after the other.
+        if term == 0 && w > 0 && !virama && p & P_SPECIAL == 0 {
+            open = true
+            began = true
+            loop {
+                total += cluster
+                cluster = w
+                last = c
+                last_w = w
+                i += 1
+                if i >= end { break }
+                c = at(s, i)
+                p = prop(c)
+                w = char_width(p, wide)
+                if w <= 0 || p & P_SPECIAL != 0 { break }
+            }
+            last_at = i - 1
+            begin = last_at
+            before = total
+            continue
+        }
+        if term != 0 { w = term_width(term, c, w) }
+        if w > 0 {
+            if virama {
+                cluster = 2
+            } else {
+                let flushed = false
+                if cluster != 0 && set != 255 && began {
+                    let whole = cluster_width(s, begin, i + 1, set)
+                    if whole >= 0 {
+                        total = before + whole
+                        flushed = true
+                        cluster = 0
+                    } else {
+                        let own = cluster_width(s, begin, i, set)
+                        if own >= 0 { total = before + own } else { total += cluster }
+                    }
+                } else { total += cluster }
+                if !flushed {
+                    cluster = w
+                    began = true
+                    begin = i
+                    before = total
+                }
+            }
+            open = true
+            last_at = i
+            last = c
+            last_w = w
+            virama = false
+        } else if p & P_VIRAMA != 0 {
+            virama = true
+        } else {
+            if open && p & P_MC != 0 {
+                cluster = 2
+                open = false
+            }
+            virama = false
+        }
+        i += 1
+    }
+    if cluster != 0 {
+        let w = if began { cluster_width(s, begin, end, set) } else { -1 }
+        if w >= 0 { total = before + w } else { total += cluster }
+    }
+    total
+}
+
+/// A character's width with the terminal's own ideas.
+priv fn term_width(term: u64, c: u32, w: i64) -> i64 {
+    let r = w
+    if w == 2 {
+        if over(term, NARROWER, c) { r = 1 } else if over(term, ZEROER, c) { r = 0 }
+    }
+    if r == 1 {
+        if over(term, NARROW_WIDER, c) { r = 2 } else if over(term, NARROW_ZEROER, c) { r = 0 }
+    }
+    r
+}

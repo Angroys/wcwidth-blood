@@ -1,0 +1,256 @@
+/// Terminal escape sequences.
+///
+/// The original has two readers that differ on odd input: its C code (ASCII digits, numbers capped at 2^31-1) and its
+/// Python code (any Unicode digit, numbers of any size). `Cx.digit` picks one: 0 for the first.
+namespace wcwidthblood
+
+const S_NONE: u64 = 0
+const S_OTHER: u64 = 1
+const S_SGR: u64 = 2
+const S_COLUMN: u64 = 3
+const S_FORWARD: u64 = 4
+const S_BACK: u64 = 5
+const S_SIZING: u64 = 6
+
+/// A sequence. `a..b` are its parameters; for text sizing the settings, with the text in `c..d`.
+@derive(Copy)
+pub struct Seq { kind: u64, end: u64, a: u64, b: u64, c: u64, d: u64 }
+
+/// Work that ends with a Python exception; `Cx` says which.
+@derive(Copy)
+pub struct Stop { kind: i64 }
+
+const STOP_INDETERMINATE: i64 = 1
+const STOP_COLUMN: i64 = 2
+const STOP_LEFT: i64 = 3
+const STOP_ILLEGAL: i64 = 4
+const STOP_VERTICAL: i64 = 5
+const STOP_RETURN: i64 = 6
+const STOP_NUMBER: i64 = 7
+const STOP_SIZING: i64 = 8
+const STOP_HUGE: i64 = 9
+const STOP_PLACEHOLDER: i64 = 10
+const STOP_PYTHON: i64 = 11
+
+pub struct Cx {
+    /// 0: read sequences like the original's C code. Else like its Python code, with CPython's digit function, or 1.
+    digit: u64
+    pos: u64
+    n: i64
+    col: i64
+    text: Vec<u32>
+    /// Colours of more than six numbers.
+    pool: Vec<i64>
+    params: Vec<Param>
+    values: Vec<i64>
+}
+
+priv fn new_cx(digit: u64) -> Cx { Cx { digit, pos: 0, n: 0, col: 0, text: [], pool: [], params: [], values: [] } }
+
+priv fn stop<T: Unit + std.Copy>(mut cx: Cx, kind: i64, s: Str<T>, a: u64, b: u64, pos: u64) needs { std.Unsafe } fails { Stop } {
+    cx.pos = pos
+    cx.text.clear()
+    for i in a..b { cx.text.push(at(s, i)) }
+    fail Stop { kind }
+}
+
+/// The end of the sequence at the ESC at `i`, or 0 when there is none.
+priv fn seq_end<T: Unit + std.Copy>(s: Str<T>, i: u64) -> u64 needs { std.Unsafe } {
+    let c = at(s, i + 1)
+    if c == OUT { return 0 }
+    if c == '[' {
+        let j = i + 2
+        while at(s, j) >= 0x30 && at(s, j) <= 0x3F { j += 1 }
+        while at(s, j) >= 0x20 && at(s, j) <= 0x2F { j += 1 }
+        let e = at(s, j)
+        return if e >= 0x40 && e <= 0x7E { j + 1 } else { i + 2 }
+    }
+    if c == ']' || c == '_' || c == 'P' || c == '^' {
+        let j = body_end(s, i + 2)
+        return if j == 0 { i + 2 } else if at(s, j) == 7 { j + 1 } else { j + 2 }
+    }
+    if (c == '(' || c == ')') && i + 2 < s.n { return i + 3 }
+    if c >= 0x20 && c <= 0x2F {
+        let j = i + 2
+        while at(s, j) >= 0x20 && at(s, j) <= 0x2F { j += 1 }
+        return if at(s, j) >= 0x30 && at(s, j) <= 0x7E { j + 1 } else { 0 }
+    }
+    if c >= 0x30 && c <= 0x7E { i + 2 } else { 0 }
+}
+
+/// Where the text of an OSC-like sequence ends: at BEL or ESC \, or 0.
+priv fn body_end<T: Unit + std.Copy>(s: Str<T>, from: u64) -> u64 needs { std.Unsafe } {
+    let j = from
+    while j < s.n {
+        let c = at(s, j)
+        if c == 7 { return j }
+        if c == ESC { return if at(s, j + 1) == '\\' { j } else { 0 } }
+        j += 1
+    }
+    0
+}
+
+/// The value of a digit, or -1.
+@inline
+priv fn digit_of(c: u32, digit: u64) -> i64 needs { Py } {
+    if c < 128 || digit < 2 || c == OUT { return if c >= '0' && c <= '9' { c.to_i64() - 48 } else { -1 } }
+    Py.digit(digit, c).to_i64()
+}
+
+/// The sequence at the ESC at `i`, told apart by what it does.
+priv fn seq_at<T: Unit + std.Copy>(cx: Cx, s: Str<T>, i: u64) -> Seq needs { std.Unsafe, Py } {
+    let q = Seq { kind: S_NONE, end: i + 1, a: 0, b: 0, c: 0, d: 0 }
+    if at(s, i + 1) == '[' && cx.digit != 0 {
+        // The digits first, then the rest of what a colour sequence may hold.
+        let j = i + 2
+        while digit_of(at(s, j), cx.digit) >= 0 { j += 1 }
+        q.a = i + 2
+        q.b = j
+        let k = j
+        while at(s, k) == ';' || at(s, k) == ':' || digit_of(at(s, k), cx.digit) >= 0 { k += 1 }
+        if at(s, k) == 'm' { return Seq { kind: S_SGR, end: k + 1, b: k, ..q } }
+        let kind = moves(at(s, j))
+        if kind != 0 { return Seq { kind, end: j + 1, ..q } }
+    }
+    let end = seq_end(s, i)
+    if end == 0 { return q }
+    q.kind = S_OTHER
+    q.end = end
+    if at(s, i + 1) == '[' && end > i + 2 && cx.digit == 0 {
+        q.a = i + 2
+        q.b = end - 1
+        let last = at(s, end - 1)
+        let before = if end > i + 3 { at(s, end - 2) } else { '0' }
+        if last == 'm' && before >= 0x30 { q.kind = S_SGR }
+        if moves(last) != 0 && before >= 0x30 { q.kind = moves(last) }
+    } else {
+        let z = sized_text(s, i, end)
+        if z.kind == S_SIZING { q = z }
+    }
+    q
+}
+priv fn moves(c: u32) -> u64 { if c == 'C' { S_FORWARD } else if c == 'D' { S_BACK } else if c == 'G' { S_COLUMN } else { 0 } }
+
+const INT_MAX: i64 = 2147483647
+/// Numbers and columns past this are refused rather than added up wrongly.
+const HUGE: i64 = 100000000000000000
+
+/// The number that starts at `a`: -1 for none.
+priv fn number<T: Unit + std.Copy>(mut cx: Cx, s: Str<T>, a: u64, b: u64) -> i64 needs { std.Unsafe, Py } fails { Stop } {
+    let v: i64 = 0
+    let i = a
+    while i < b {
+        let d = digit_of(at(s, i), cx.digit)
+        if d < 0 { break }
+        if v < HUGE { v = v * 10 + d }
+        i += 1
+    }
+    if i == a { return -1 }
+    if cx.digit == 0 { return if v > INT_MAX { INT_MAX } else { v } }
+    if v >= HUGE || i - a > 4300 { stop(mut cx, STOP_NUMBER, s, a, i, a)? }
+    v
+}
+
+/// Whether the sequence `a..b` moves the cursor or clears in a way that depends on the screen.
+priv fn indeterminate<T: Unit + std.Copy>(s: Str<T>, a: u64, b: u64, digit: u64) -> bool needs { std.Unsafe, Py } {
+    let c = at(s, a + 1)
+    if c != '[' { return b == a + 2 && (c == '8' || c == 'D' || c == 'M' || c == 'c') }
+    let j = a + 2
+    while digit_of(at(s, j), digit) >= 0 { j += 1 }
+    let x = at(s, j)
+    if j >= b { return false }
+    if x == 'K' || x == 'J' || x == 'H' || x == 'A' || x == 'B' || x == 'P' || x == 'M' || x == 'L' || x == '@'
+        || x == 'S' || x == 'T' || x == 'd' { return true }
+    if x == 'X' { return j > a + 2 }
+    if x == ';' && j > a + 2 {
+        let k = j + 1
+        while digit_of(at(s, k), digit) >= 0 { k += 1 }
+        return k > j + 1 && k < b && (at(s, k) == 'r' || at(s, k) == 'H')
+    }
+    if x == '?' && j == a + 2 {
+        let e = at(s, b - 1)
+        return (e == 'h' || e == 'l') && (same(part(s, j + 1, b - 1), "1049") || same(part(s, j + 1, b - 1), "47"))
+    }
+    false
+}
+
+priv fn same<T: Unit + std.Copy>(s: Str<T>, t: str) -> bool needs { std.Unsafe } {
+    if s.n != t.len() { return false }
+    for i in 0..s.n { if at(s, i) != t.byte(i).to_u32() { return false } }
+    true
+}
+
+// Text sizing: OSC 66.
+
+@derive(Copy)
+pub struct Sizing { scale: i64, width: i64, num: i64, den: i64, v: i64, h: i64, bad: bool }
+
+/// Reads `key=value:key=value`. `bad` tells that strict reading refuses it.
+priv fn sizing<T: Unit + std.Copy>(cx: Cx, s: Str<T>, a: u64, b: u64) -> Sizing needs { std.Unsafe, Py } {
+    let r = Sizing { scale: 1, width: 0, num: 0, den: 0, v: 0, h: 0, bad: false }
+    if a == b || (cx.digit == 0 && b - a >= 64) { return r }
+    let i = a
+    while i <= b {
+        let e = i
+        while e < b && at(s, e) != ':' { e += 1 }
+        let q = i
+        while q < e && at(s, q) != '=' { q += 1 }
+        let key = at(s, i)
+        let top: i64 = if key == 's' || key == 'w' { 7 } else if key == 'n' || key == 'd' { 15 }
+            else if key == 'v' || key == 'h' { 2 } else { -1 }
+        if q == e || top < 0 || q == i || (cx.digit != 0 && q != i + 1) {
+            r.bad = true
+            i = e + 1
+            continue
+        }
+        let low: i64 = if key == 's' { 1 } else { 0 }
+        let x = whole(cx, s, q + 1, e)
+        if x is .Some(v0) {
+            let v = v0
+            if v < low || v > top { r.bad = true }
+            if v < low { v = low }
+            if v > top { v = top }
+            if key == 's' { r.scale = v } else if key == 'w' { r.width = v } else if key == 'n' { r.num = v }
+                else if key == 'd' { r.den = v } else if key == 'v' { r.v = v } else { r.h = v }
+        } else { r.bad = true }
+        i = e + 1
+    }
+    r
+}
+
+/// A whole number as `int` reads it, or without spaces and underscores in the C code's way. Large ones are capped.
+priv fn whole<T: Unit + std.Copy>(cx: Cx, s: Str<T>, a0: u64, b0: u64) -> Option<i64> needs { std.Unsafe, Py } {
+    let a = a0
+    let b = b0
+    if cx.digit != 0 {
+        while a < b && is_space(at(s, a)) { a += 1 }
+        while b > a && is_space(at(s, b - 1)) { b -= 1 }
+    }
+    let minus = a < b && at(s, a) == '-'
+    if a < b && (at(s, a) == '-' || at(s, a) == '+') { a += 1 }
+    let v: i64 = 0
+    let digits: u64 = 0
+    let after = false
+    while a < b {
+        let c = at(s, a)
+        if c == '_' && cx.digit != 0 && after {
+            after = false
+        } else {
+            let d = digit_of(c, cx.digit)
+            if d < 0 { return .None }
+            if v < 1000 { v = v * 10 + d }
+            digits += 1
+            after = true
+        }
+        a += 1
+    }
+    if !after || (cx.digit != 0 && digits > 4300) { return .None }
+    .Some(if minus { 0 - v } else { v })
+}
+
+/// The columns of a sized text.
+priv fn sizing_width<T: Unit + std.Copy>(z: Sizing, s: Str<T>, wide: bool) -> i64 needs { std.Unsafe } {
+    if z.width > 0 { return z.scale * z.width }
+    let w = measure(s, wide, 0)
+    if w < 0 { 0 } else { w * z.scale }
+}

@@ -1,0 +1,221 @@
+/// `propagate_sgr`, `strip_sequences`, sequences, line breaks and padding for Python.
+namespace wcwidthblood
+
+// A list that is being filled; 0 once something failed.
+priv fn list_of(a: Api, n: u64) -> u64 needs { Py } { Py.make(a.list_new, n) }
+/// Puts `v` in the list or tuple `o`, which takes it over. False when there is no `v`.
+priv fn set_item(o: u64, set: u64, i: u64, v: u64) -> bool needs { Py } { v != 0 && Py.put(set, o, i, v) == 0 }
+priv fn pair(a: Api, x: u64, y: u64) -> u64 needs { Py } {
+    let t = if x != 0 && y != 0 { Py.make(a.tuple_new, 2) } else { 0 }
+    if t == 0 { return 0 }
+    if set_item(t, a.tuple_set, 0, x) && set_item(t, a.tuple_set, 1, y) { t } else { 0 }
+}
+
+priv fn strip_into<T: Unit + std.Copy>(mut out: Vec<u32>, s: Str<T>) -> bool needs { std.Unsafe } {
+    let i: u64 = 0
+    let from: u64 = 0
+    let any = false
+    while i < s.n {
+        if s.p.read_at(i).cp() != ESC {
+            i += 1
+            continue
+        }
+        let to = seq_end(s, i)
+        if to == 0 {
+            i += 1
+            continue
+        }
+        if !any { out.reserve(s.n) }
+        any = true
+        put(mut out, s, from, i)
+        let q = sized_text(s, i, to)
+        put(mut out, s, q.c, q.d)
+        i = to
+        from = to
+    }
+    if any { put(mut out, s, from, s.n) }
+    any
+}
+/// `strip_sequences(text)`
+@export("wc_strip")
+pub fn wc_strip(a: Api, args: u64, n: u64, names: u64) -> u64 { provide { std.Unsafe } { provide { Py } {
+    let g = collect(a, args, n, names, 1)
+    let t = text_of(a, g.v[0])
+    if !g.good || t.kind == 0 { return ask_twin(a, args, n, names) }
+    let out: Vec<u32> = []
+    let any = if t.kind == 1 { strip_into(mut out, narrow(t)) } else if t.kind == 2 { strip_into(mut out, middle(t)) }
+        else { strip_into(mut out, broad(t)) }
+    if any { text_out(a, out.view_of()) } else { given(a, g.v[0]) }
+} } }
+
+/// The pieces of `s` in turn: where each ends, and whether it is a sequence.
+priv fn split_into<T: Unit + std.Copy>(mut out: Vec<u64>, s: Str<T>) needs { std.Unsafe } {
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < s.n {
+        if s.p.read_at(i).cp() != ESC {
+            i += 1
+            continue
+        }
+        if i > from { out.push(i * 2) }
+        let to = seq_end(s, i)
+        i = if to == 0 { i + 1 } else { to }
+        out.push(i * 2 + 1)
+        from = i
+    }
+    if from < s.n { out.push(s.n * 2) }
+}
+/// A list of `(text, is a sequence)`.
+@export("wc_sequences")
+pub fn wc_sequences(a: Api, args: u64, n: u64, names: u64) -> u64 { provide { std.Unsafe } { provide { Py } {
+    let g = collect(a, args, n, names, 1)
+    let t = text_of(a, g.v[0])
+    if !g.good || t.kind == 0 { return ask_twin(a, args, n, names) }
+    let ends: Vec<u64> = []
+    if t.kind == 1 { split_into(mut ends, narrow(t)) } else if t.kind == 2 { split_into(mut ends, middle(t)) }
+        else { split_into(mut ends, broad(t)) }
+    let l = list_of(a, ends.len())
+    let from: u64 = 0
+    for i in 0..ends.len() {
+        let to = ends[i] / 2
+        let p = if l == 0 { 0 } else {
+            pair(a, Py.substring(a.substring, g.v[0], from, to), given(a, if ends[i] % 2 == 1 { a.yes } else { a.no }))
+        }
+        if l != 0 && !set_item(l, a.list_set, i, p) {
+            Py.on(a.decref, l)
+            return 0
+        }
+        from = to
+    }
+    l
+} } }
+
+/// `propagate_sgr(lines)`: `name0` set for the Python code's way of reading.
+@export("wc_propagate")
+pub fn wc_propagate(a: Api, args: u64, n: u64, names: u64) -> u64 { provide { std.Unsafe } { provide { Py } {
+    let g = collect(a, args, n, names, 1)
+    let o = g.v[0]
+    if !g.good || o == 0 || (word(o, 1) != a.t_list && word(o, 1) != a.t_tuple) { return ask_twin(a, args, n, names) }
+    let count = word(o, 2)
+    let items = if word(o, 1) == a.t_list { word(o, 3) } else { o + 24 }
+    let python = a.name0 != 0
+    for i in 0..count {
+        let t = text_of(a, word(items, i))
+        if t.kind == 0 { return ask_twin(a, args, n, names) }
+        if broken(t) { python = true }
+    }
+    let cx = new_cx(if python { a.digit } else { 0 })
+    let l = list_of(a, count)
+    if l == 0 { return 0 }
+    let style = PLAIN
+    let out: Vec<u32> = []
+    for i in 0..count {
+        let line = word(items, i)
+        let t = text_of(a, line)
+        let made: u64 = 0
+        let old = style
+        try {
+            style = if t.kind == 1 { style_after(mut cx, style, narrow(t))? }
+                else if t.kind == 2 { style_after(mut cx, style, middle(t))? } else { style_after(mut cx, style, broad(t))? }
+        } catch {
+            Stop { kind } => {
+                Py.on(a.decref, l)
+                return raise(a, cx, kind)
+            }
+        }
+        if !styled(old) && !styled(style) {
+            made = given(a, line)
+        } else {
+            out.clear()
+            put_style(cx, mut out, old)
+            put_text(mut out, t)
+            if styled(style) { put_str(mut out, RESET) }
+            made = text_out(a, out.view_of())
+        }
+        if !set_item(l, a.list_set, i, made) {
+            Py.on(a.decref, l)
+            return 0
+        }
+    }
+    l
+} } }
+const RESET: str = "\u{1b}[0m"
+priv fn put_text(mut out: Vec<u32>, t: Text) needs { std.Unsafe } {
+    out.reserve(t.n)
+    if t.kind == 1 { put(mut out, narrow(t), 0, t.n) } else if t.kind == 2 { put(mut out, middle(t), 0, t.n) }
+        else { put(mut out, broad(t), 0, t.n) }
+}
+
+/// Whether there is half a surrogate pair, which the original's C code does not take: its Python code does the work.
+priv fn broken(t: Text) -> bool needs { std.Unsafe } {
+    if t.kind == 2 { surrogates(middle(t)) } else if t.kind == 4 { surrogates(broad(t)) } else { false }
+}
+
+// Padding.
+
+/// `ljust`, or with `name0` True `rjust`, or with False `center`; with `name1` like the Python code.
+@export("wc_align")
+pub fn wc_align(a: Api, args: u64, n: u64, names: u64) -> u64 { provide { std.Unsafe } { provide { Py } {
+    let g = collect(a, args, n, names, 3)
+    let t = text_of(a, g.v[0])
+    let good = g.good && t.kind != 0 && g.v[1] != 0
+    let dest = read_int(a, g.v[1], 0, mut good)
+    let c: u32 = 32
+    let python = a.name1 != 0 || broken(t)
+    if g.v[2] != 0 {
+        let f = text_of(a, g.v[2])
+        if broken(f) { python = true }
+        if f.kind == 0 || f.n != 1 { good = false } else {
+            c = if f.kind == 1 { at(narrow(f), 0) } else if f.kind == 2 { at(middle(f), 0) } else { at(broad(f), 0) }
+        }
+    }
+    let term = read_term(a, g.v[5], mut good)
+    let mode = read_mode(a, g.v[3], mut good)
+    let wide = read_wide(a, g.v[4], mut good)
+    if !good { return ask_twin(a, args, n, names) }
+    let w = t.n.to_i64()
+    if !is_plain(t) {
+        let cx = new_cx(if mode == M_STRICT || python { a.digit } else { 0 })
+        w = columns_of(mut cx, t, Opts { mode: if mode == M_PARSE && !python { M_PAD } else { mode }, tab: 8, wide, term }) catch { Stop { kind } => return raise(a, cx, kind) }
+    }
+    if dest <= w { return given(a, g.v[0]) }
+    let pad = (dest - w).to_u64()
+    let left = if a.name0 == 0 { 0 } else if a.name0 == a.yes { pad }
+        else { pad / 2 + (pad & dest.to_u64() & 1) }
+    let top: u32 = if t.ascii { 127 } else if t.kind == 1 { 255 } else if t.kind == 2 { 65535 } else { 1114111 }
+    if c > top { top = if c < 256 { 255 } else if c < 65536 { 65535 } else { 1114111 } }
+    // A length past what Python can hold ends in its own MemoryError.
+    let r = Py.new_str(a.new_str, t.n + pad, top)
+    if r == 0 { return 0 }
+    if (left > 0 && Py.fill(a.fill, r, 0, left, c) < 0)
+        || (t.n > 0 && Py.copy_chars(a.copy_chars, r, left, g.v[0], 0, t.n) < 0)
+        || (pad > left && Py.fill(a.fill, r, left + t.n, pad - left, c) < 0) {
+        Py.on(a.decref, r)
+        return 0
+    }
+    r
+} } }
+
+// Line breaks.
+
+/// `line_breaks(text, hyphens)`: a list of `(index, mandatory)`.
+@export("wc_breaks")
+pub fn wc_breaks(a: Api, args: u64, n: u64, names: u64) -> u64 { provide { std.Unsafe } { provide { Py } {
+    let g = collect(a, args, n, names, 2)
+    let t = text_of(a, g.v[0])
+    let h = g.v[1]
+    if !g.good || t.kind == 0 || (h != 0 && h != a.yes && h != a.no) { return ask_twin(a, args, n, names) }
+    let out: Vec<u64> = []
+    if t.kind == 1 { breaks(mut out, narrow(t), h != a.no) } else if t.kind == 2 { breaks(mut out, middle(t), h != a.no) }
+        else { breaks(mut out, broad(t), h != a.no) }
+    let l = list_of(a, out.len())
+    if l == 0 { return 0 }
+    for i in 0..out.len() {
+        let p = pair(a, number_out(a, (out[i] / 2).to_i64()), given(a, if out[i] % 2 == 1 { a.yes } else { a.no }))
+        if !set_item(l, a.list_set, i, p) {
+            Py.on(a.decref, l)
+            return 0
+        }
+    }
+    l
+} } }
