@@ -1,0 +1,253 @@
+/// Colours and text styles: SGR sequences.
+namespace wcwidthblood
+
+/// A number, or numbers joined with colons: `values[a..a + n]`.
+@derive(Copy)
+pub struct Param { joined: bool, a: u64, n: u64 }
+
+/// No colour when `n` is 0. More than six numbers are in `Cx.pool` from `v[0]`.
+@derive(Copy)
+pub struct Color { n: u64, v: [i64; 6] }
+
+/// Bit `k` of `on` is code `k`; bit 10 is 21, the double underline.
+@derive(Copy)
+pub struct Style { on: u32, fg: Color, bg: Color }
+
+const NO_COLOR: Color = Color { n: 0, v: [0, 0, 0, 0, 0, 0] }
+const PLAIN: Style = Style { on: 0, fg: NO_COLOR, bg: NO_COLOR }
+
+priv fn styled(t: Style) -> bool { t.on != 0 || t.fg.n != 0 || t.bg.n != 0 }
+
+priv fn color_at(cx: Cx, c: Color, i: u64) -> i64 { if c.n > 6 { cx.pool[c.v[0].to_u64() + i] } else { c.v[i] } }
+
+priv fn same_color(cx: Cx, a: Color, b: Color) -> bool {
+    if a.n != b.n { return false }
+    for i in 0..a.n { if color_at(cx, a, i) != color_at(cx, b, i) { return false } }
+    true
+}
+priv fn same_style(cx: Cx, a: Style, b: Style) -> bool {
+    a.on == b.on && same_color(cx, a.fg, b.fg) && same_color(cx, a.bg, b.bg)
+}
+
+/// Reads the parameters `a..b` into `cx.params`.
+priv fn read_params<T: Unit + std.Copy>(mut cx: Cx, s: Str<T>, a: u64, b: u64) needs { std.Unsafe, Py } fails { Stop } {
+    cx.params.clear()
+    cx.values.clear()
+    if a == b {
+        cx.params.push(Param { joined: false, a: 0, n: 1 })
+        cx.values.push(0)
+        return
+    }
+    let i = a
+    while i < b || (i == b && cx.digit != 0) {
+        let from = cx.values.len()
+        let joined = false
+        loop {
+            let v = number(mut cx, s, i, b)?
+            while i < b && at(s, i) != ';' && at(s, i) != ':' { i += 1 }
+            let colon = i < b && at(s, i) == ':'
+            if colon { joined = true }
+            let count = cx.values.len() - from
+            // The C code reads at most six numbers, and none after a last colon.
+            let none = cx.digit == 0 && joined && (count == 6 || (count > 0 && !colon && at(s, i - 1) == ':'))
+            if !none { cx.values.push(if v < 0 { 0 } else { v }) }
+            if !colon { break }
+            i += 1
+        }
+        cx.params.push(Param { joined, a: from, n: cx.values.len() - from })
+        i += 1
+    }
+    if cx.digit == 0 { return }
+    // `38;5:1` and `38;2:1:2:3` are one colour. The new parameter takes the numbers of both.
+    let k: u64 = 0
+    while k + 1 < cx.params.len() {
+        let p = cx.params[k]
+        let q = cx.params[k + 1]
+        let base = cx.values[p.a]
+        if !p.joined && (base == 38 || base == 48) && q.joined {
+            let mode = cx.values[q.a]
+            if (mode == 5 && q.n == 2) || (mode == 2 && (q.n == 4 || q.n == 5)) {
+                // The two stand side by side in `values`.
+                cx.params[k] = Param { joined: true, a: p.a, n: q.n + 1 }
+                for j in k + 1..cx.params.len() - 1 { cx.params[j] = cx.params[j + 1] }
+                cx.params.truncate(cx.params.len() - 1)
+            }
+        }
+        k += 1
+    }
+}
+
+priv fn color_of(mut cx: Cx, a: u64, n: u64) -> Color {
+    let c = Color { n, ..NO_COLOR }
+    if n > 6 {
+        c.v[0] = cx.pool.len().to_i64()
+        for i in 0..n { cx.pool.push(cx.values[a + i]) }
+    } else { for i in 0..n { c.v[i] = cx.values[a + i] } }
+    c
+}
+
+/// The style after `cx.params`.
+priv fn apply_params(mut cx: Cx, from: Style) -> Style {
+    let t = from
+    let k: u64 = 0
+    while k < cx.params.len() {
+        let p = cx.params[k]
+        let v = if p.n > 0 { cx.values[p.a] } else { 0 }
+        k += 1
+        if p.joined {
+            if p.n >= 2 && v == 38 { t.fg = color_of(mut cx, p.a, p.n) }
+            if p.n >= 2 && v == 48 { t.bg = color_of(mut cx, p.a, p.n) }
+            continue
+        }
+        if v == 38 || v == 48 {
+            let c = extended(cx, v, mut k)
+            if c.n != 0 { if v == 38 { t.fg = c } else { t.bg = c } }
+            continue
+        }
+        if v == 0 { t = PLAIN }
+        else if v <= 9 { t.on = t.on | (1u32 << v.to_u32()) }
+        else if v == 21 { t.on = t.on | 1024 }
+        else if v == 22 { t.on = t.on & ~6u32 }
+        else if v == 23 { t.on = t.on & ~8u32 }
+        else if v == 24 { t.on = t.on & ~1040u32 }
+        else if v == 25 { t.on = t.on & ~96u32 }
+        else if v >= 27 && v <= 29 { t.on = t.on & ~(1u32 << (v - 20).to_u32()) }
+        else if (v >= 30 && v <= 37) || (v >= 90 && v <= 97) { t.fg = Color { n: 1, v: [v, 0, 0, 0, 0, 0] } }
+        else if (v >= 40 && v <= 47) || (v >= 100 && v <= 107) { t.bg = Color { n: 1, v: [v, 0, 0, 0, 0, 0] } }
+        else if v == 39 { t.fg = NO_COLOR }
+        else if v == 49 { t.bg = NO_COLOR }
+    }
+    t
+}
+
+/// The colour after 38 or 48; takes the parameters it reads, also when they make none.
+priv fn extended(cx: Cx, base: i64, mut k: u64) -> Color {
+    if k >= cx.params.len() { return NO_COLOR }
+    let m = cx.params[k]
+    k += 1
+    let mode = cx.values[m.a]
+    if m.joined {
+        if cx.digit != 0 { return NO_COLOR }
+        if mode == 5 && m.n == 2 { return Color { n: 3, v: [base, 5, cx.values[m.a + 1], 0, 0, 0] } }
+        if mode == 2 && (m.n == 4 || m.n == 5) {
+            let c = Color { n: m.n + 1, v: [base, 2, 0, 0, 0, 0] }
+            for i in 1..m.n { c.v[i + 1] = cx.values[m.a + i] }
+            return c
+        }
+        return NO_COLOR
+    }
+    let want: u64 = if mode == 5 { 1 } else if mode == 2 { 3 } else { 0 }
+    if want == 0 { return NO_COLOR }
+    let c = Color { n: want + 2, v: [base, mode, 0, 0, 0, 0] }
+    let good = true
+    for i in 0..want {
+        if k >= cx.params.len() { return NO_COLOR }
+        let p = cx.params[k]
+        k += 1
+        if p.joined {
+            // The Python code takes all three before it looks at them.
+            if cx.digit == 0 { return NO_COLOR }
+            good = false
+        }
+        c.v[i + 2] = cx.values[p.a]
+    }
+    if good { c } else { NO_COLOR }
+}
+
+priv fn restyle<T: Unit + std.Copy>(mut cx: Cx, t: Style, s: Str<T>, a: u64, b: u64) -> Style needs { std.Unsafe, Py } fails { Stop } {
+    read_params(mut cx, s, a, b)?
+    apply_params(mut cx, t)
+}
+
+priv fn put_number(mut out: Vec<u32>, n: i64) {
+    let d: [u32; 20] = [0; 20]
+    let k: u64 = 0
+    let v = n
+    loop {
+        d[k] = 48 + (v % 10).to_u32()
+        k += 1
+        v = v / 10
+        if v == 0 { break }
+    }
+    while k > 0 {
+        k -= 1
+        out.push(d[k])
+    }
+}
+priv fn put_str(mut out: Vec<u32>, s: str) { for i in 0..s.len() { out.push(s.byte(i).to_u32()) } }
+priv fn put<T: Unit + std.Copy>(mut out: Vec<u32>, s: Str<T>, a: u64, b: u64) needs { std.Unsafe } {
+    for i in a..b { out.push(at(s, i)) }
+}
+
+priv fn put_color(cx: Cx, mut out: Vec<u32>, c: Color) {
+    let mark: u32 = if c.n > 5 && color_at(cx, c, 1) == 2 { ':' } else { ';' }
+    for i in 0..c.n {
+        if i > 0 { out.push(mark) }
+        put_number(mut out, color_at(cx, c, i))
+    }
+}
+
+/// The sequence that turns `t` on; nothing for a plain style.
+priv fn put_style(cx: Cx, mut out: Vec<u32>, t: Style) {
+    if !styled(t) { return }
+    out.push(ESC)
+    out.push('[')
+    let more = false
+    for k in 1u32..11u32 {
+        if t.on & (1u32 << k) != 0 {
+            if more { out.push(';') }
+            put_number(mut out, if k == 10 { 21 } else { k.to_i64() })
+            more = true
+        }
+    }
+    if t.fg.n != 0 {
+        if more { out.push(';') }
+        put_color(cx, mut out, t.fg)
+        more = true
+    }
+    if t.bg.n != 0 {
+        if more { out.push(';') }
+        put_color(cx, mut out, t.bg)
+    }
+    out.push('m')
+}
+
+/// The next colour sequence at or after `i`: its start, or `s.n`. `a..b` become its parameters.
+priv fn find_sgr<T: Unit + std.Copy>(cx: Cx, s: Str<T>, from: u64, mut a: u64, mut b: u64) -> u64 needs { std.Unsafe, Py } {
+    let i = from
+    while i < s.n {
+        if at(s, i) == ESC && at(s, i + 1) == '[' {
+            let j = i + 2
+            if cx.digit == 0 {
+                while at(s, j) >= 0x30 && at(s, j) <= 0x3F { j += 1 }
+                while at(s, j) >= 0x20 && at(s, j) <= 0x2F { j += 1 }
+            } else { while at(s, j) == ';' || at(s, j) == ':' || digit_of(at(s, j), cx.digit) >= 0 { j += 1 } }
+            if at(s, j) == 'm' {
+                a = i + 2
+                b = j
+                return i
+            }
+        }
+        i += 1
+    }
+    s.n
+}
+
+/// The style after all colour sequences in `s`.
+priv fn style_after<T: Unit + std.Copy>(mut cx: Cx, from: Style, s: Str<T>) -> Style needs { std.Unsafe, Py } fails { Stop } {
+    let t = from
+    let i: u64 = 0
+    let a: u64 = 0
+    let b: u64 = 0
+    loop {
+        i = find_sgr(cx, s, i, mut a, mut b)
+        if i >= s.n { break }
+        t = restyle(mut cx, t, s, a, b)?
+        i = b + 1
+    }
+    t
+}
+priv fn put_all(mut out: Vec<u32>, more: [u32]) {
+    out.reserve(more.len())
+    for c in more { out.push(c) }
+}

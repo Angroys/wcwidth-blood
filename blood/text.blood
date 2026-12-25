@@ -1,0 +1,152 @@
+/// Text as Python stores it, the properties of a character, and what terminals do differently.
+namespace wcwidthblood
+
+/// One character as stored: 1, 2 or 4 bytes.
+pub trait Unit { fn cp(x: Self) -> u32 }
+impl Unit for u8 { @inline fn cp(x: Self) -> u32 { x.to_u32() } }
+impl Unit for u16 { @inline fn cp(x: Self) -> u32 { x.to_u32() } }
+impl Unit for u32 { @inline fn cp(x: Self) -> u32 { x } }
+
+/// `n` characters at `p`. They belong to a Python string, or to a buffer that outlives this value.
+@derive(Copy)
+pub struct Str<T> { p: std.ffi.Ptr<T>, n: u64 }
+
+/// The character at `i`; past the end, one that is no character.
+@inline
+priv fn at<T: Unit + std.Copy>(s: Str<T>, i: u64) -> u32 needs { std.Unsafe } {
+    if i < s.n { s.p.read_at(i).cp() } else { OUT }
+}
+
+const OUT: u32 = 0xFFFFFFFF
+const ESC: u32 = 27
+
+priv fn part<T: Unit + std.Copy>(s: Str<T>, a: u64, b: u64) -> Str<T> needs { std.Unsafe } {
+    let hi = if b > s.n { s.n } else { b }
+    let lo = if a > hi { hi } else { a }
+    Str<T> { p: std.ffi.Ptr.from_raw<T>(s.p.raw() + lo * std.mem.size_of<T>()), n: hi - lo }
+}
+
+// Properties. The low three bits say how wide a character is.
+
+const W_MASK: u32 = 7
+const W_AMBIGUOUS: u32 = 3
+const W_CONTROL: u32 = 4
+const P_VIRAMA: u32 = 8
+const P_MC: u32 = 16
+const P_VS16: u32 = 32
+const P_VS15: u32 = 64
+const P_EMOJI: u32 = 128
+/// Joiner, variation selector, regional indicator or skin tone.
+const P_SPECIAL: u32 = 256
+const P_LINKER: u32 = 8192
+const P_CONSONANT: u32 = 16384
+const P_INCB_EXTEND: u32 = 32768
+const P_PICT: u32 = 65536
+const P_PI: u32 = 8388608
+const P_PF: u32 = 16777216
+const P_EA: u32 = 33554432
+const P_PICT_CN: u32 = 67108864
+const P_DOTTED: u32 = 134217728
+
+@inline
+priv fn prop(c: u32) -> u32 {
+    if c < 256 { return PROP_LOW[c.to_u64()] }
+    if c > 0x10FFFF { return 1 }
+    PROP[KIND[PAGE[(c >> 7).to_u64()].to_u64() * 128 + (c & 127).to_u64()].to_u64()]
+}
+
+/// The width of a character on its own: -1, 0, 1 or 2.
+@inline
+priv fn char_width(p: u32, wide: bool) -> i64 {
+    let w = p & W_MASK
+    if w < 3 { return w.to_i64() }
+    if w == W_CONTROL { return -1 }
+    if wide { 2 } else { 1 }
+}
+
+/// What `str.isspace` calls a space.
+priv fn is_space(c: u32) -> bool {
+    if c < 128 { return c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) }
+    if c < 0x1680 { return c == 0x85 || c == 0xA0 }
+    c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F
+        || c == 0x3000
+}
+
+// Terminals.
+
+/// A terminal: its number, plus one. 0 is no terminal.
+priv fn over(term: u64, kind: u64, c: u32) -> bool {
+    if term == 0 { return false }
+    let w = ((term - 1) * 6 + kind) * 2
+    let lo = OVER_AT[w].to_u64()
+    let hi = lo + OVER_AT[w + 1].to_u64()
+    if lo == hi || c < OVER_LO[lo] { return false }
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if OVER_LO[mid] <= c { lo = mid } else { hi = mid }
+    }
+    c <= OVER_HI[lo]
+}
+const NARROWER: u64 = 0
+const VS16_NARROWER: u64 = 1
+const VS15_WIDER: u64 = 2
+const ZEROER: u64 = 3
+const NARROW_WIDER: u64 = 4
+const NARROW_ZEROER: u64 = 5
+
+/// The set of clusters a terminal measures its own way, or 255.
+priv fn cluster_set(term: u64) -> u64 { if term == 0 { 255 } else { TERM_SET[term - 1].to_u64() } }
+
+const LONGEST: u64 = 10
+
+/// The width that set gives to the characters from `a` to `b`, or -1.
+priv fn cluster_width<T: Unit + std.Copy>(s: Str<T>, a: u64, b: u64, set: u64) -> i64 needs { std.Unsafe } {
+    if set == 255 || b <= a || b - a > LONGEST { return -1 }
+    // No set has a cluster whose second or only character is below U+0300.
+    if at(s, if b - a > 1 { a + 1 } else { a }) < 768 { return -1 }
+    let lo = CLUSTER_SET_AT[set].to_u64()
+    let hi = CLUSTER_SET_AT[set + 1].to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let e = CLUSTER_SET[mid]
+        let from = CLUSTER_AT[(e >> 4).to_u64()].to_u64()
+        let len = CLUSTER_AT[(e >> 4).to_u64() + 1].to_u64() - from
+        let order: i64 = 0
+        let i: u64 = 0
+        while order == 0 {
+            if i == len || i == b - a {
+                order = if i == len && i == b - a { 2 } else if i == len { -1 } else { 1 }
+            } else {
+                let x = CLUSTER_CP[from + i]
+                let y = at(s, a + i)
+                if x < y { order = -1 } else if x > y { order = 1 }
+            }
+            i += 1
+        }
+        if order == 2 { return (e & 15).to_i64() }
+        if order < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    -1
+}
+
+/// The terminal with this name or alias.
+priv fn find_term(name: [u8]) -> u64 {
+    let a: u64 = 0
+    let b = name.len()
+    while a < b && blank(name[a]) { a += 1 }
+    while b > a && blank(name[b - 1]) { b -= 1 }
+    if a == b { return 0 }
+    let from: u64 = 0
+    for which in 0..TERM_LEN.len() {
+        let n = TERM_LEN[which].to_u64()
+        if n == b - a {
+            let i: u64 = 0
+            while i < n && lower(name[a + i]) == TERM_NAME[from + i] { i += 1 }
+            if i == n { return TERM_ID[which].to_u64() + 1 }
+        }
+        from += n + 1
+    }
+    0
+}
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+priv fn blank(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }

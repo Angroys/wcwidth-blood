@@ -1,0 +1,27 @@
+wcswidth ascii 11                 0.000052    0.000065  x0.80  min x0.73
+wcswidth cjk 8                    0.000073    0.000075  x0.98  min x0.96
+wcswidth mixed 32                 0.000115    0.000097  x1.18  min x1.12
+wcswidth ascii 1e5                0.061682    0.063361  x0.97  min x1.02
+wcswidth cjk 1e5                  0.433774    0.198464  x2.19  min x2.62
+wcswidth mixed 1e5                0.263629    0.153964  x1.71  min x1.81
+wcswidth hindi 1e5                0.534421    0.246893  x2.16  min x2.00
+wcwidth cached                    0.000132    0.000160  x0.83  min x0.85
+wcwidth uncached 5000 chars       0.408792    0.663847  x0.62  min x0.77
+wcstwidth mixed 32 kitty          0.004067    0.001387  x2.93  min x2.33
+width ascii 11                    0.000142    0.000177  x0.80  min x0.78
+width sgr 47                      0.000382    0.000458  x0.83  min x0.79
+width sgr 1e5                     0.438271    0.353474  x1.24  min x1.18
+iter_graphemes mixed 32           0.000512    0.000641  x0.80  min x0.75
+iter_graphemes mixed 1e5          1.537750    2.189417  x0.70  min x0.75
+iter_line_breaks 85               0.003572    0.005402  x0.66  min x0.93
+strip_sequences 47                0.000161    0.000133  x1.20  min x1.17
+strip_sequences 1e5               0.187013    0.138035  x1.35  min x1.42
+ljust cjk                         0.000239    0.000109  x2.20  min x2.25
+center sgr                        0.000373    0.000279  x1.34  min x1.32
+clip mixed 32                     0.001381    0.000909  x1.52  min x1.59
+clip sgr 47                       0.001689    0.000931  x1.81  min x1.44
+clip cursor moves                 0.008783    0.000753  x11.66  min x11.96
+wrap 85                           0.041659    0.007557  x5.51  min x5.64
+wrap 1e5                         60.938709    7.961833  x7.65  min x7.97
+wrap sgr 1e4                      7.284125    0.521666  x13.96  min x10.01
+propagate_sgr 200 lines           0.018427    0.013102  x1.41  min x1.20

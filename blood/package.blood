@@ -1,0 +1,4 @@
+Package {
+    name: "wcwidthblood"
+    ffi: Ffi { symbols: ["wc_*", "memcpy", "@indirect"] }
+}

@@ -1,0 +1,233 @@
+/// The calls between Python and Blood.
+///
+/// Python sees one built-in function per operation. Its `self` is a bytes object holding `Api`: addresses of the C API,
+/// of a few Python objects, and of the operation's keyword names. The caller holds the GIL. Arguments of the usual
+/// types are read here; every other call goes to `twin`, a Python function that raises the right exception or puts
+/// the arguments in the usual form and calls again.
+namespace wcwidthblood
+
+@repr(C) @derive(Copy)
+pub struct Api {
+    h0: u64, h1: u64, h2: u64, h3: u64,
+    twin: u64,
+    kw0: u64, kw1: u64, kw2: u64, kw3: u64, kw4: u64, kw5: u64, kw6: u64, kw7: u64, kw8: u64, kw9: u64,
+    /// How CPython lays out a `str`: where its flags start, and where the text is.
+    shift: u64, ascii_at: u64, wide_at: u64,
+    digit: u64, t_str: u64, t_int: u64, t_iter: u64, t_back: u64, t_list: u64, t_tuple: u64,
+    none: u64, yes: u64, no: u64, one: u64, two: u64, parse: u64, strict: u64, ignore: u64, name0: u64, name1: u64,
+    fail: u64, itself: u64,
+    vcall: u64, int_of: u64, long_of: u64, error: u64, clear: u64, incref: u64, decref: u64,
+    from_kind: u64, new_str: u64, fill: u64, copy_chars: u64, substring: u64,
+    list_new: u64, list_set: u64, tuple_new: u64, tuple_set: u64, dict_new: u64, dict_set: u64,
+    getenv: u64, malloc: u64, init: u64, free: u64,
+}
+
+priv extern service Py {
+    @indirect fn digit(fp: u64, c: u32) -> i32;
+    /// `memcpy` of nothing: gives back where `v` is.
+    fn address(@ptr v: [u32], src: u64, n: u64) -> u64 = "memcpy";
+    @indirect fn vcall(fp: u64, f: u64, args: u64, n: u64, names: u64) -> u64;
+    @indirect fn vcall_with(fp: u64, f: u64, @ptr args: [u64], n: u64, names: u64) -> u64;
+    @indirect fn int_of(fp: u64, v: i64) -> u64;
+    @indirect fn long_of(fp: u64, o: u64) -> i64;
+    @indirect fn get(fp: u64) -> u64;
+    @indirect fn run(fp: u64);
+    @indirect fn on(fp: u64, o: u64);
+    @indirect fn from_kind(fp: u64, kind: i32, @ptr p: [u32], n: u64) -> u64;
+    @indirect fn from_memory(fp: u64, kind: i32, p: u64, n: u64) -> u64;
+    @indirect fn new_str(fp: u64, n: u64, top: u32) -> u64;
+    @indirect fn fill(fp: u64, o: u64, at: u64, n: u64, c: u32) -> i64;
+    @indirect fn copy_chars(fp: u64, to: u64, at: u64, from: u64, from_at: u64, n: u64) -> i64;
+    @indirect fn substring(fp: u64, o: u64, a: u64, b: u64) -> u64;
+    @indirect fn make(fp: u64, n: u64) -> u64;
+    @indirect fn put(fp: u64, o: u64, i: u64, v: u64) -> i32;
+    @indirect fn put_key(fp: u64, d: u64, k: u64, v: u64) -> i32;
+    @indirect fn getenv(fp: u64, @ptr name: [u8]) -> u64;
+    @indirect fn init(fp: u64, o: u64, t: u64) -> u64;
+}
+
+priv fn word(p: u64, i: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p).read_at(i) }
+
+/// Up to ten arguments; 0 for one that is not given.
+@derive(Copy)
+pub struct Args { v: [u64; 10], good: bool }
+
+/// Sorts the arguments into `Args`: at most `places` by position. Not `good` when the call is wrong or unusual.
+priv fn collect(a: Api, args: u64, n: u64, names: u64, places: u64) -> Args needs { std.Unsafe } {
+    let r = Args { v: [0; 10], good: n <= places }
+    if !r.good { return r }
+    for i in 0..n { r.v[i] = word(args, i) }
+    if names != 0 {
+        let kw: [u64; 10] = [a.kw0, a.kw1, a.kw2, a.kw3, a.kw4, a.kw5, a.kw6, a.kw7, a.kw8, a.kw9]
+        for j in 0..word(names, 2) {
+            let name = word(names, 3 + j)
+            let k: u64 = 0
+            while k < 10 && kw[k] != name { k += 1 }
+            if k == 10 || r.v[k] != 0 {
+                r.good = false
+                return r
+            }
+            r.v[k] = word(args, n + j)
+        }
+    }
+    r
+}
+/// `args` counts the ones by position only, as in a vectorcall.
+priv fn ask_twin(a: Api, args: u64, n: u64, names: u64) -> u64 needs { Py } { Py.vcall(a.vcall, a.twin, args, n, names) }
+
+/// The text of a `str`. `kind` is 0 for anything but an ordinary `str` object.
+@derive(Copy)
+pub struct Text { kind: u64, p: u64, n: u64, ascii: bool }
+
+priv fn text_of(a: Api, o: u64) -> Text needs { std.Unsafe } {
+    let none = Text { kind: 0, p: 0, n: 0, ascii: false }
+    if o == 0 || word(o, 1) != a.t_str { return none }
+    let flags = std.ffi.Ptr.from_raw<u32>(o).read_at(8) >> a.shift.to_u32()
+    if flags & 8 == 0 { return none }
+    let ascii = flags & 16 != 0
+    Text { kind: (flags & 7).to_u64(), p: o + (if ascii { a.ascii_at } else { a.wide_at }), n: word(o, 2), ascii }
+}
+priv fn narrow(t: Text) -> Str<u8> needs { std.Unsafe } { Str<u8> { p: std.ffi.Ptr.from_raw<u8>(t.p), n: t.n } }
+priv fn middle(t: Text) -> Str<u16> needs { std.Unsafe } { Str<u16> { p: std.ffi.Ptr.from_raw<u16>(t.p), n: t.n } }
+priv fn broad(t: Text) -> Str<u32> needs { std.Unsafe } { Str<u32> { p: std.ffi.Ptr.from_raw<u32>(t.p), n: t.n } }
+
+priv fn is_plain(t: Text) -> bool needs { std.Unsafe } { t.ascii && plain(narrow(t)) }
+
+/// `ambiguous_width`, when it is 1 or 2.
+priv fn read_wide(a: Api, o: u64, mut good: bool) -> bool {
+    if o != 0 && o != a.one && o != a.two { good = false }
+    o == a.two
+}
+
+/// The terminal `term_program` names.
+priv fn read_term(a: Api, o: u64, mut good: bool) -> u64 needs { std.Unsafe, Py } {
+    if o == a.no || o == a.none || o == 0 { return 0 }
+    if o == a.yes {
+        let p = Py.getenv(a.getenv, b"TERM_PROGRAM\0")
+        if p == 0 || std.ffi.Ptr.from_raw<u8>(p).read() == 0 { p = Py.getenv(a.getenv, b"TERM\0") }
+        if p == 0 { return 0 }
+        let b = std.ffi.Ptr.from_raw<u8>(p)
+        let n: u64 = 0
+        while n < 64 && b.read_at(n) != 0 { n += 1 }
+        return named(Str<u8> { p: b, n })
+    }
+    let t = text_of(a, o)
+    if t.kind == 0 {
+        good = false
+        return 0
+    }
+    if t.ascii { named(narrow(t)) } else { 0 }
+}
+priv fn named(s: Str<u8>) -> u64 needs { std.Unsafe } {
+    if s.n >= 64 { return 0 }
+    let b: [u8; 64] = [0; 64]
+    for i in 0..s.n { b[i] = s.p.read_at(i) }
+    find_term(b[0..s.n])
+}
+
+/// A whole number that fits; `good` turns false for anything else.
+priv fn read_int(a: Api, o: u64, default: i64, mut good: bool) -> i64 needs { std.Unsafe, Py } {
+    if o == 0 { return default }
+    if word(o, 1) != a.t_int {
+        good = false
+        return default
+    }
+    let v = Py.long_of(a.long_of, o)
+    if v == -1 && Py.get(a.error) != 0 {
+        Py.run(a.clear)
+        good = false
+    }
+    v
+}
+
+priv fn read_mode(a: Api, o: u64, mut good: bool) -> u64 {
+    if o == 0 || o == a.none || o == a.parse { return M_PARSE }
+    if o == a.ignore { return M_IGNORE }
+    if o != a.strict { good = false }
+    M_STRICT
+}
+
+priv fn given(a: Api, o: u64) -> u64 needs { Py } {
+    Py.on(a.incref, o)
+    o
+}
+priv fn number_out(a: Api, v: i64) -> u64 needs { Py } { Py.int_of(a.int_of, v) }
+priv fn text_out(a: Api, v: [u32]) -> u64 needs { Py } { Py.from_kind(a.from_kind, 4, v, v.len()) }
+
+/// Raises the exception that `cx` describes.
+priv fn raise(a: Api, cx: Cx, kind: i64) -> u64 needs { Py } {
+    let v: [u64; 5] = [number_out(a, kind), text_out(a, cx.text.view_of()), number_out(a, cx.pos.to_i64()),
+        number_out(a, cx.n), number_out(a, cx.col)]
+    let r: u64 = 0
+    if v[0] != 0 && v[1] != 0 && v[2] != 0 && v[3] != 0 && v[4] != 0 { r = Py.vcall_with(a.vcall, a.fail, v, 5, 0) }
+    for o in v { if o != 0 { Py.on(a.decref, o) } }
+    if r != 0 { Py.on(a.decref, r) }
+    0
+}
+
+// Widths.
+
+@export("wc_wcwidth")
+pub fn wc_wcwidth(a: Api, args: u64, n: u64, names: u64) -> u64 { provide { std.Unsafe } { provide { Py } {
+    let g = collect(a, args, n, names, 3)
+    let t = text_of(a, g.v[0])
+    let good = g.good && t.kind != 0 && t.n <= 1
+    let wide = read_wide(a, g.v[2], mut good)
+    if !good { return ask_twin(a, args, n, names) }
+    let c = if t.n == 0 { 0 } else if t.kind == 1 { at(narrow(t), 0) } else if t.kind == 2 { at(middle(t), 0) }
+        else { at(broad(t), 0) }
+    number_out(a, char_width(prop(c), wide))
+} } }
+
+/// `wcswidth` and `wcstwidth`: the second has a fifth argument, on by default.
+priv fn string_width(a: Api, args: u64, n: u64, names: u64, places: u64) -> u64 needs { std.Unsafe, Py } {
+    let g = collect(a, args, n, names, places)
+    let t = text_of(a, g.v[0])
+    if g.good && t.kind != 0 && g.v[1] == 0 && g.v[3] == 0 && g.v[4] == 0 && is_plain(t) {
+        return number_out(a, t.n.to_i64())
+    }
+    let good = g.good && t.kind != 0
+    if g.v[1] != 0 && g.v[1] != a.none {
+        let most = read_int(a, g.v[1], 0, mut good)
+        if most < 0 { t.n = 0 } else if most.to_u64() < t.n { t.n = most.to_u64() }
+    }
+    let wide = read_wide(a, g.v[3], mut good)
+    let term: u64 = 0
+    if places == 5 { term = read_term(a, if g.v[4] == 0 { a.yes } else { g.v[4] }, mut good) }
+    if !good { return ask_twin(a, args, n, names) }
+    number_out(a, if t.kind == 1 { measure(narrow(t), wide, term) } else if t.kind == 2 { measure(middle(t), wide, term) }
+        else { measure(broad(t), wide, term) })
+}
+@export("wc_wcswidth")
+pub fn wc_wcswidth(a: Api, args: u64, n: u64, names: u64) -> u64 { provide { std.Unsafe } { provide { Py } {
+    string_width(a, args, n, names, 4)
+} } }
+@export("wc_wcstwidth")
+pub fn wc_wcstwidth(a: Api, args: u64, n: u64, names: u64) -> u64 { provide { std.Unsafe } { provide { Py } {
+    string_width(a, args, n, names, 5)
+} } }
+
+priv fn columns_of(mut cx: Cx, t: Text, o: Opts) -> i64 needs { std.Unsafe, Py } fails { Stop } {
+    if t.kind == 1 { columns(mut cx, narrow(t), o)? } else if t.kind == 2 { columns(mut cx, middle(t), o)? }
+        else { columns(mut cx, broad(t), o)? }
+}
+
+/// `width(text, *, control_codes, tabsize, ambiguous_width, term_program)`. With `name1` set, like the Python code.
+@export("wc_width")
+pub fn wc_width(a: Api, args: u64, n: u64, names: u64) -> u64 { provide { std.Unsafe } { provide { Py } {
+    let g = collect(a, args, n, names, 1)
+    let t = text_of(a, g.v[0])
+    let good = g.good && t.kind != 0
+    let term = read_term(a, g.v[4], mut good)
+    let py = a.name1 != 0
+    let mode = if py && g.v[1] != 0 && g.v[1] != a.parse && g.v[1] != a.strict && g.v[1] != a.ignore { M_OTHER }
+        else { read_mode(a, g.v[1], mut good) }
+    let tab = read_int(a, g.v[2], 8, mut good)
+    if tab > INT_MAX || tab < -INT_MAX { good = false }
+    let wide = read_wide(a, g.v[3], mut good)
+    if !good { return ask_twin(a, args, n, names) }
+    if is_plain(t) { return number_out(a, t.n.to_i64()) }
+    let cx = new_cx(if py || mode == M_STRICT { a.digit } else { 0 })
+    let w = columns_of(mut cx, t, Opts { mode, tab, wide, term }) catch { Stop { kind } => return raise(a, cx, kind) }
+    number_out(a, w)
+} } }

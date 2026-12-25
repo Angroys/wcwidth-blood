@@ -1,0 +1,689 @@
+/// Cutting text to the columns `start..end`: `clip`.
+namespace wcwidthblood
+
+/// `direct` skips the C code's way. `over`: 0 to paint only text that moves the cursor back, 1 always, 2 never.
+@derive(Copy)
+pub struct Clip { start: i64, end: i64, tab: i64, wide: bool, term: u64, sgr: bool, mode: u64, over: u64, direct: bool }
+
+const LAST: i64 = 9223372036854775807
+/// The most characters a result may have; more is a MemoryError.
+const MOST: u64 = 67108864
+const STOP_LONG: i64 = 12
+
+/// The styles around the result: `first` where it starts, `last` where it ends.
+@derive(Copy)
+pub struct Worn { some: bool, first: Style, changed: bool, last: Style }
+const BARE: Worn = Worn { some: false, first: PLAIN, changed: false, last: PLAIN }
+
+priv fn low(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+priv fn high(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+/// Adds `fill` `n` times.
+priv fn repeat(mut out: Vec<u32>, fill: [u32], n: i64) fails { Stop } {
+    if n <= 0 || fill.len() == 0 { return }
+    if out.len() + n.to_u64() > MOST || fill.len() > MOST || n.to_u64() * fill.len() > MOST { fail Stop { kind: STOP_LONG } }
+    for _i in 0..n { for c in fill { out.push(c) } }
+}
+
+/// Clips `s` as Python's `clip` does. `o.end` is `LAST` for the end of the text.
+priv fn clip_text<T: Unit + std.Copy>(
+    mut cx: Cx, s: Str<T>, o0: Clip, fill: [u32], mut out: Vec<u32>,
+) needs { std.Unsafe, Py } fails { Stop } {
+    let o = o0
+    o.start = high(o.start, 0)
+    if o.end <= o.start { return }
+    if plain(s) {
+        if o.start < s.n.to_i64() { put(mut out, s, o.start.to_u64(), low(o.end, s.n.to_i64()).to_u64()) }
+        return
+    }
+    let python = cx.digit
+    let worn = BARE
+    if !o.direct && o.mode == M_PARSE && o.over != 1 && o.tab > 0 && fill.len() == 1 && fill[0] < 128 {
+        cx.digit = 0
+        let done = clip_c(mut cx, s, o, fill, mut out)?
+        cx.digit = python
+        if done { return }
+    }
+    let esc = find(s, ESC, 0) < s.n
+    if !esc { o.sgr = false }
+    let paint = o.mode != M_IGNORE && (o.over == 1 || (o.over == 0
+        && (find(s, 8, 0) < s.n || find(s, 13, 0) < s.n || (esc && move_after(cx, s, 0) != 0))))
+    let body: Vec<u32> = []
+    if paint { clip_paint(mut cx, s, o, fill, mut body, mut worn)? } else {
+        let _ = clip_simple(mut cx, s, o, fill, mut body, mut worn)?
+    }
+    wear(cx, mut out, body.view_of(), worn)
+}
+
+/// The way of the original's C code. False when it leaves the text to the Python code; `out` is then unchanged.
+priv fn clip_c<T: Unit + std.Copy>(
+    mut cx: Cx, s: Str<T>, o0: Clip, fill: [u32], mut out: Vec<u32>,
+) -> bool needs { std.Unsafe, Py } fails { Stop } {
+    let o = o0
+    o.start = low(o.start, INT_MAX)
+    o.end = low(o.end, INT_MAX)
+    if o.end <= o.start { return !surrogates(s) }
+    if surrogates(s) || find(s, 8, 0) < s.n || find(s, 13, 0) < s.n { return false }
+    let i = find(s, ESC, 0)
+    if i == s.n { o.sgr = false }
+    while i < s.n {
+        if at(s, i + 1) == '[' {
+            let e = seq_end(s, i)
+            // Parameters, then other signs, then the last: any of them counts here.
+            if e > i + 2 && moves(at(s, e - 1)) != 0 { return false }
+        }
+        i = find(s, ESC, i + 1)
+    }
+    let body: Vec<u32> = []
+    let worn = BARE
+    if !clip_simple(mut cx, s, o, fill, mut body, mut worn)? { return false }
+    wear(cx, mut out, body.view_of(), worn)
+    true
+}
+
+/// Adds `body` between the sequence that turns its style on and the one that ends it.
+priv fn wear(cx: Cx, mut out: Vec<u32>, body: [u32], w: Worn) {
+    out.reserve(body.len() + 8)
+    if w.some { put_style(cx, mut out, w.first) }
+    put_all(mut out, body)
+    if w.some && styled(if w.changed { w.last } else { w.first }) { put_str(mut out, RESET) }
+}
+
+priv fn surrogates<T: Unit + std.Copy>(s: Str<T>) -> bool needs { std.Unsafe } {
+    if std.mem.size_of<T>() == 1 { return false }
+    for i in 0..s.n { if s.p.read_at(i).cp() & 0xFFFFF800 == 0xD800 { return true } }
+    false
+}
+
+/// Where `c` is, at or after `from`; or `s.n`.
+priv fn find<T: Unit + std.Copy>(s: Str<T>, c: u32, from: u64) -> u64 needs { std.Unsafe } {
+    let i = from
+    while i < s.n && s.p.read_at(i).cp() != c { i += 1 }
+    if i > s.n { s.n } else { i }
+}
+
+/// The end of the first thing at or after `from` that moves the cursor sideways, or 0.
+priv fn move_after<T: Unit + std.Copy>(cx: Cx, s: Str<T>, from: u64) -> u64 needs { std.Unsafe, Py } {
+    let i = from
+    while i < s.n {
+        let c = s.p.read_at(i).cp()
+        if c == 8 || c == 13 { return i + 1 }
+        if c == ESC && at(s, i + 1) == '[' {
+            let j = i + 2
+            while digit_of(at(s, j), cx.digit) >= 0 { j += 1 }
+            if moves(at(s, j)) != 0 { return j + 1 }
+        }
+        i += 1
+    }
+    0
+}
+
+/// The columns of one cluster.
+priv fn cell_width<T: Unit + std.Copy>(mut cx: Cx, s: Str<T>, o: Clip) -> i64 needs { std.Unsafe, Py } fails { Stop } {
+    if s.n == 1 {
+        let c = at(s, 0)
+        if c >= 32 && c < 127 { return 1 }
+    }
+    if cx.digit == 0 { return high(measure(s, o.wide, o.term), 0) }
+    columns(mut cx, s, Opts { mode: M_PARSE, tab: 8, wide: o.wide, term: o.term })?
+}
+
+// Hyperlinks: OSC 8.
+
+const L_NONE: u64 = 0
+const L_EMPTY: u64 = 1
+const L_OUTSIDE: u64 = 2
+const L_VISIBLE: u64 = 3
+
+/// `ESC ]8;parameters;address` and its end: the parameters are `a..b`, the address `c..d`.
+priv fn link_at<T: Unit + std.Copy>(s: Str<T>, i: u64, end: u64) -> Option<Seq> needs { std.Unsafe } {
+    if end <= i + 4 || at(s, i + 1) != ']' || at(s, i + 2) != '8' || at(s, i + 3) != ';' { return .None }
+    let d = if at(s, end - 1) == 7 { end - 1 } else { end - 2 }
+    let b = i + 4
+    while b < d && at(s, b) != ';' { b += 1 }
+    if b >= d { return .None }
+    .Some(Seq { kind: S_OTHER, end, a: i + 4, b, c: b + 1, d })
+}
+/// The start of the next closing link at or after `from`, or `s.n`; `to` becomes its end.
+priv fn link_close<T: Unit + std.Copy>(s: Str<T>, from: u64, mut to: u64) -> u64 needs { std.Unsafe } {
+    let i = find(s, ESC, from)
+    while i < s.n {
+        if at(s, i + 1) == ']' && at(s, i + 2) == '8' && at(s, i + 3) == ';' && at(s, i + 4) == ';' {
+            let c = at(s, i + 5)
+            to = if c == 7 { i + 6 } else if c == ESC && at(s, i + 6) == '\\' { i + 7 } else { 0 }
+            if to != 0 { return i }
+        }
+        i = find(s, ESC, i + 1)
+    }
+    s.n
+}
+
+/// What becomes of a link: its end, how far it reaches, and the part of its text that shows in `out`.
+@derive(Copy)
+pub struct Link { how: u64, end: u64, width: i64, shown: i64 }
+
+priv fn clip_link<T: Unit + std.Copy>(
+    mut cx: Cx, s: Str<T>, q: Seq, col: i64, o: Clip, fill: [u32], mut none_after: u64, mut out: Vec<u32>,
+) -> Link needs { std.Unsafe, Py } fails { Stop } {
+    let r = Link { how: L_NONE, end: 0, width: 0, shown: 0 }
+    if q.end >= none_after { return r }
+    let close = link_close(s, q.end, mut r.end)
+    if close == s.n {
+        none_after = q.end
+        return r
+    }
+    if q.c == q.d && close > q.end { return r }
+    let inner = part(s, q.end, close)
+    let w = Opts { mode: o.mode, tab: o.tab, wide: o.wide, term: o.term }
+    r.width = columns(mut cx, inner, w)?
+    if r.width == 0 {
+        r.how = L_EMPTY
+        return r
+    }
+    if col + r.width <= o.start || col >= o.end {
+        r.how = L_OUTSIDE
+        return r
+    }
+    clip_text(mut cx, inner, Clip { start: high(0, o.start - col), end: if col < 0 && o.end > LAST + col { LAST } else { o.end - col },
+        sgr: false, over: 0, direct: false, ..o }, fill, mut out)?
+    r.shown = columns(mut cx, whole_of(out), w)?
+    keep(out)
+    r.how = L_VISIBLE
+    r
+}
+
+/// Writes `ESC ]8;parameters;address` with its own ending, or the sequence that closes it.
+priv fn put_link<T: Unit + std.Copy>(mut out: Vec<u32>, s: Str<T>, q: Seq, close: bool) needs { std.Unsafe } {
+    put_str(mut out, "\u{1b}]8;")
+    if close { out.push(';') } else { put(mut out, s, q.a, q.d) }
+    put(mut out, s, q.d, q.end)
+}
+
+// Sized text: OSC 66.
+
+/// Something to write at a column: `text[a..b]`.
+@derive(Copy)
+pub struct Piece { a: u64, b: u64, w: i64, col: i64 }
+
+priv fn put_sizing<T: Unit + std.Copy>(mut out: Vec<u32>, z: Sizing, s: Str<T>, a: u64, b: u64, q: Seq) needs { std.Unsafe } {
+    put_str(mut out, "\u{1b}]66;")
+    let more = false
+    let keys: [u32; 6] = ['s', 'w', 'n', 'd', 'v', 'h']
+    let vals: [i64; 6] = [z.scale, z.width, z.num, z.den, z.v, z.h]
+    for k in 0..6 {
+        if vals[k] != (if k == 0 { 1 } else { 0 }) {
+            if more { out.push(':') }
+            out.push(keys[k])
+            out.push('=')
+            put_number(mut out, vals[k])
+            more = true
+        }
+    }
+    out.push(';')
+    put(mut out, s, a, b)
+    put(mut out, s, q.d, q.end)
+}
+
+/// Cuts a sized text into `pieces`; gives its width.
+priv fn clip_sized<T: Unit + std.Copy>(
+    mut cx: Cx, s: Str<T>, q: Seq, z: Sizing, col: i64, o: Clip, fill: [u32], mut text: Vec<u32>, mut pieces: Vec<Piece>,
+) -> i64 needs { std.Unsafe, Py } fails { Stop } {
+    let width = sizing_width(z, part(s, q.c, q.d), o.wide)
+    if col >= o.start && col + width <= o.end {
+        let a = text.len()
+        put_sizing(mut text, z, s, q.c, q.d, q)
+        pieces.push(Piece { a, b: text.len(), w: width, col })
+        return width
+    }
+    if col >= o.end || col + width <= o.start { return width }
+    let from = high(0, o.start - col)
+    let to = low(o.end, col + width) - col
+    // Units that show whole wait in `open_a..open_b`, to be written as one.
+    let open_a: u64 = 0
+    let open_b: u64 = 0
+    let open_n: i64 = 0
+    let open_w: i64 = 0
+    let open_col = col + from
+    let i = q.c
+    let at_col: i64 = 0
+    let count: i64 = 0
+    while if z.width > 0 { count < z.width } else { i < q.d } {
+        let e = if i < q.d { cluster_end(s, i, q.d) } else { i }
+        let w = if z.width > 0 { z.scale } else { cell_width(mut cx, part(s, i, e), o)? * z.scale }
+        count += 1
+        let a = i
+        i = e
+        let end = at_col + w
+        if end <= from {
+            at_col = end
+            continue
+        }
+        if at_col >= to { break }
+        let shows = low(end, to) - high(at_col, from)
+        if shows == w && w > 0 {
+            if open_n == 0 {
+                open_col = col + high(at_col, from)
+                open_a = a
+            }
+            open_b = e
+            open_n += 1
+            open_w += w
+        } else {
+            if open_n > 0 {
+                let b = text.len()
+                put_sizing(mut text, Sizing { width: if z.width > 0 { open_n } else { 0 }, ..z }, s, open_a, open_b, q)
+                pieces.push(Piece { a: b, b: text.len(), w: open_w, col: open_col })
+                open_n = 0
+                open_w = 0
+            }
+            for k in 0..high(shows, 0) {
+                let b = text.len()
+                for c in fill { text.push(c) }
+                pieces.push(Piece { a: b, b: text.len(), w: 1, col: col + high(at_col, from) + k })
+            }
+        }
+        at_col = end
+    }
+    if open_n > 0 {
+        let b = text.len()
+        put_sizing(mut text, Sizing { width: if z.width > 0 { open_n } else { 0 }, ..z }, s, open_a, open_b, q)
+        pieces.push(Piece { a: b, b: text.len(), w: open_w, col: open_col })
+    }
+    width
+}
+
+// Text that only moves forward.
+
+/// False only in the C code's way, for what that leaves to the Python code.
+priv fn clip_simple<T: Unit + std.Copy>(
+    mut cx: Cx, s: Str<T>, o: Clip, fill: [u32], mut out: Vec<u32>, mut worn: Worn,
+) -> bool needs { std.Unsafe, Py } fails { Stop } {
+    let style = PLAIN
+    let col: i64 = 0
+    let i: u64 = 0
+    let none_after = std.u64.MAX
+    while i < s.n {
+        let c = at(s, i)
+        if col >= o.end && c != 13 && c != 8 && c != 9 && c != ESC {
+            if worn.some { break }
+            i = find(s, ESC, i + 1)
+            continue
+        }
+        if c == ESC {
+            let q = seq_at(cx, s, i)
+            if q.kind == S_NONE {
+                out.push(ESC)
+                i += 1
+                continue
+            }
+            let from = i
+            i = q.end
+            if q.kind == S_SGR && o.sgr {
+                style = restyle(mut cx, style, s, q.a, q.b)?
+                if worn.some && col < o.end {
+                    put(mut out, s, from, q.end)
+                    worn.changed = true
+                    worn.last = style
+                }
+                continue
+            }
+            if cx.digit == 0 && (q.kind == S_SIZING || (q.end >= from + 4 && same(part(s, from + 1, from + 4), "]8;"))) {
+                return false
+            }
+            if link_at(s, from, q.end) is .Some(l) {
+                let shown: Vec<u32> = []
+                let r = clip_link(mut cx, s, l, col, o, fill, mut none_after, mut shown)?
+                if r.how == L_NONE {
+                    put(mut out, s, from, q.end)
+                    continue
+                }
+                i = r.end
+                if r.how == L_EMPTY { continue }
+                if r.how == L_VISIBLE {
+                    put_link(mut out, s, l, false)
+                    put_all(mut out, shown.view_of())
+                    put_link(mut out, s, l, true)
+                    if o.sgr && !worn.some {
+                        worn.some = true
+                        worn.first = style
+                    }
+                    if o.sgr && find(whole_of(shown), ESC, 0) < shown.len() {
+                        let a: u64 = 0
+                        let b: u64 = 0
+                        if find_sgr(cx, whole_of(shown), 0, mut a, mut b) < shown.len() {
+                            style = style_after(mut cx, style, whole_of(shown))?
+                            worn.changed = true
+                            worn.last = style
+                        }
+                    }
+                    keep(shown)
+                }
+                col += r.width
+                continue
+            }
+            if q.kind == S_SIZING {
+                let z = sizing(cx, s, q.a, q.b)
+                if z.bad && o.mode == M_STRICT { stop(mut cx, STOP_SIZING, s, q.a, q.b, from)? }
+                let pieces: Vec<Piece> = []
+                let text: Vec<u32> = []
+                let w = clip_sized(mut cx, s, q, z, col, o, fill, mut text, mut pieces)?
+                put_all(mut out, text.view_of())
+                if o.sgr && !worn.some && ((col >= o.start && col + w <= o.end) || (col < o.end && col + w > o.start)) {
+                    worn.some = true
+                    worn.first = style
+                }
+                col += w
+                continue
+            }
+            if o.mode == M_STRICT && indeterminate(s, from, q.end, cx.digit) {
+                stop(mut cx, STOP_INDETERMINATE, s, from, q.end, from)?
+            }
+            put(mut out, s, from, q.end)
+            continue
+        }
+        if c == 9 {
+            if o.tab > 0 {
+                let next = tab_after(col, o.tab)
+                let n = low(next, o.end) - high(col, o.start)
+                if n > 0 {
+                    repeat(mut out, [32], n)?
+                    if o.sgr && !worn.some {
+                        worn.some = true
+                        worn.first = style
+                    }
+                }
+                col = next
+            } else if o.start <= col && col < o.end { out.push(9) }
+            i += 1
+            continue
+        }
+        let e = cluster_end(s, i, s.n)
+        let w = cell_width(mut cx, part(s, i, e), o)?
+        if w == 0 {
+            if o.start <= col && col < o.end { put(mut out, s, i, e) }
+        } else {
+            let whole = col >= o.start && col + w <= o.end
+            if whole { put(mut out, s, i, e) } else if col < o.end && col + w > o.start {
+                repeat(mut out, fill, low(o.end, col + w) - high(o.start, col))?
+                whole = true
+            }
+            if whole && o.sgr && !worn.some {
+                worn.some = true
+                worn.first = style
+            }
+        }
+        col += w
+        i = e
+        if col > HUGE { fail Stop { kind: STOP_HUGE } }
+    }
+    true
+}
+priv fn tab_after(col: i64, tab: i64) -> i64 {
+    let over_tab = col % tab
+    col + tab - (if over_tab < 0 { over_tab + tab } else { over_tab })
+}
+
+// Text that moves back over itself: each column holds what was written there last.
+
+/// What is in a column: `ink[a..b]`, `w` columns wide, in style `style`.
+@derive(Copy)
+pub struct Cell { a: u64, b: u64, w: i64, style: u64 }
+
+pub struct Sheet {
+    ink: Vec<u32>
+    cells: Map<i64, Cell>
+    /// Sequences and marks without a width, in the order they came. `w` is not used.
+    marks: Vec<Piece>
+    styles: Vec<Style>
+    /// The fill character is `ink[0..fill]`.
+    fill: u64
+    track: bool
+}
+
+/// Stops before `n` more columns would take too much memory.
+priv fn room(t: Sheet, n: i64) fails { Stop } {
+    if n > 0 && t.cells.len() + n.to_u64() > 8388608 { fail Stop { kind: STOP_LONG } }
+}
+
+priv fn write_cells(mut t: Sheet, a: u64, b: u64, w: i64, col: i64, mut worn: Worn) fails { Stop } {
+    let now = t.styles.len() - 1
+    if w == 0 {
+        if a == b { return }
+        t.marks.push(Piece { a, b, w: 0, col })
+    } else {
+        room(t, 1)?
+        for k in 0..w {
+            let x = col + k
+            if t.cells.lookup(x - 1) is .Some(l) {
+                if l.w == 2 { t.cells.insert(x - 1, Cell { a: 0, b: t.fill, w: 1, style: l.style }) }
+            }
+            if t.cells.lookup(x) is .Some(l) {
+                if l.w == 2 { t.cells.insert(x + 1, Cell { a: 0, b: t.fill, w: 1, style: l.style }) }
+                let _ = t.cells.remove(x)
+            }
+        }
+        t.cells.insert(col, Cell { a, b, w, style: now })
+    }
+    if t.track && !worn.some {
+        worn.some = true
+        worn.first = t.styles[now]
+    }
+}
+
+priv fn clip_paint<T: Unit + std.Copy>(
+    mut cx: Cx, s: Str<T>, o: Clip, fill: [u32], mut out: Vec<u32>, mut worn: Worn,
+) needs { std.Unsafe, Py } fails { Stop } {
+    let t = Sheet { ink: [], cells: Map.new(), marks: [], styles: [PLAIN], fill: fill.len(), track: o.sgr }
+    for c in fill { t.ink.push(c) }
+    let strict = o.mode == M_STRICT
+    let col: i64 = 0
+    let i: u64 = 0
+    let none_after = std.u64.MAX
+    // The end of the next cursor movement; 0 when not looked for, `NEVER` when there is none.
+    let moving: u64 = 0
+    while i < s.n {
+        let c = at(s, i)
+        if col > HUGE * 10 { stop(mut cx, STOP_HUGE, s, i, i + 1, i)? }
+        if col >= o.end && c != 13 && c != 8 && c != 9 && c != ESC {
+            if moving < i || moving == 0 {
+                moving = move_after(cx, s, i)
+                if moving == 0 { moving = std.u64.MAX }
+            }
+            if moving == std.u64.MAX {
+                if worn.some { break }
+                i = find(s, ESC, i + 1)
+                continue
+            }
+        }
+        let a = t.ink.len()
+        if c == ESC {
+            let q = seq_at(cx, s, i)
+            let from = i
+            i = q.end
+            if q.kind == S_NONE {
+                t.ink.push(ESC)
+                t.marks.push(Piece { a, b: a + 1, w: 0, col })
+                continue
+            }
+            if q.kind == S_SGR && o.sgr {
+                let now = t.styles[t.styles.len() - 1]
+                let next = restyle(mut cx, now, s, q.a, q.b)?
+                if !same_style(cx, now, next) { t.styles.push(next) }
+                if worn.some && col < o.end {
+                    put(mut t.ink, s, from, q.end)
+                    t.marks.push(Piece { a, b: t.ink.len(), w: 0, col })
+                }
+                continue
+            }
+            if link_at(s, from, q.end) is .Some(l) {
+                let shown: Vec<u32> = []
+                let r = clip_link(mut cx, s, l, col, o, fill, mut none_after, mut shown)?
+                if r.how == L_NONE {
+                    put(mut t.ink, s, from, q.end)
+                    t.marks.push(Piece { a, b: t.ink.len(), w: 0, col })
+                    continue
+                }
+                i = r.end
+                if r.how == L_EMPTY { continue }
+                if r.how == L_VISIBLE {
+                    put_link(mut t.ink, s, l, false)
+                    let b = t.ink.len()
+                    t.marks.push(Piece { a, b, w: 0, col })
+                    put_all(mut t.ink, shown.view_of())
+                    let e = t.ink.len()
+                    write_cells(mut t, b, e, r.shown, col, mut worn)?
+                    if o.sgr {
+                        let now = t.styles[t.styles.len() - 1]
+                        let next = style_after(mut cx, now, whole_of(shown))?
+                        keep(shown)
+                        if !same_style(cx, now, next) { t.styles.push(next) }
+                    }
+                    put_link(mut t.ink, s, l, true)
+                    t.marks.push(Piece { a: e, b: t.ink.len(), w: 0, col: col + r.shown })
+                }
+                col += r.width
+                continue
+            }
+            if q.kind == S_SIZING {
+                let z = sizing(cx, s, q.a, q.b)
+                if z.bad && strict { stop(mut cx, STOP_SIZING, s, q.a, q.b, from)? }
+                let pieces: Vec<Piece> = []
+                let w = clip_sized(mut cx, s, q, z, col, o, fill, mut t.ink, mut pieces)?
+                for p in pieces { write_cells(mut t, p.a, p.b, p.w, p.col, mut worn)? }
+                col += w
+                continue
+            }
+            if strict && indeterminate(s, from, q.end, cx.digit) {
+                stop(mut cx, STOP_INDETERMINATE, s, from, q.end, from)?
+            }
+            if q.kind == S_COLUMN || q.kind == S_FORWARD || q.kind == S_BACK {
+                let n = number(mut cx, s, q.a, q.b)?
+                if n < 0 { n = 1 }
+                if q.kind == S_COLUMN { col = n - 1 } else if q.kind == S_FORWARD {
+                    room(t, low(col + n, o.end) - high(col, o.start))?
+                    for x in high(col, o.start)..high(high(col, o.start), low(col + n, o.end)) {
+                        write_cells(mut t, 0, t.fill, 1, x, mut worn)?
+                    }
+                    col += n
+                } else {
+                    if strict && n > col {
+                        cx.n = n
+                        cx.col = col
+                        stop(mut cx, STOP_LEFT, s, from, q.end, from)?
+                    }
+                    col = high(col - n, 0)
+                }
+                continue
+            }
+            put(mut t.ink, s, from, q.end)
+            t.marks.push(Piece { a, b: t.ink.len(), w: 0, col })
+            continue
+        }
+        if c == 13 || c == 8 {
+            if c == 13 { col = 0 } else if col > 0 { col -= 1 }
+            i += 1
+            continue
+        }
+        if c == 9 {
+            if o.tab > 0 {
+                let next = tab_after(col, o.tab)
+                t.ink.push(32)
+                room(t, low(next, o.end) - high(col, o.start))?
+                for x in high(col, o.start)..high(high(col, o.start), low(next, o.end)) {
+                    write_cells(mut t, a, a + 1, 1, x, mut worn)?
+                }
+                col = next
+            } else if o.start <= col && col < o.end {
+                t.ink.push(9)
+                t.marks.push(Piece { a, b: a + 1, w: 0, col })
+            }
+            i += 1
+            continue
+        }
+        let e = cluster_end(s, i, s.n)
+        let w = cell_width(mut cx, part(s, i, e), o)?
+        if w == 0 {
+            if o.start <= col && col < o.end {
+                put(mut t.ink, s, i, e)
+                t.marks.push(Piece { a, b: t.ink.len(), w: 0, col })
+            }
+        } else if col >= o.start && col + w <= o.end {
+            put(mut t.ink, s, i, e)
+            let b = t.ink.len()
+            write_cells(mut t, a, b, w, col, mut worn)?
+        } else if col < o.end && col + w > o.start {
+            for x in high(o.start, col)..low(o.end, col + w) { write_cells(mut t, 0, t.fill, 1, x, mut worn)? }
+        }
+        col += w
+        i = e
+    }
+    read_sheet(mut cx, t, o, mut out, mut worn)?
+}
+
+/// Adds `ink[a..b]`, and follows the colour sequences in it.
+priv fn append_ink(mut cx: Cx, t: Sheet, a: u64, b: u64, mut out: Vec<u32>, worn: Worn, mut style: Style)
+    needs { std.Unsafe, Py } fails { Stop } {
+    let esc = false
+    for k in a..b {
+        out.push(t.ink[k])
+        if t.ink[k] == ESC { esc = true }
+    }
+    if esc && worn.some { style = style_after(mut cx, style, part(whole_of(t.ink), a, b))? }
+}
+
+/// Reads the columns from left to right.
+priv fn read_sheet(mut cx: Cx, t: Sheet, o: Clip, mut out: Vec<u32>, mut worn: Worn) needs { std.Unsafe, Py } fails { Stop } {
+    let style = worn.first
+    let at_cell: Vec<i64> = Vec.with_capacity<i64>(t.cells.len())
+    for c in t.cells.keys_view() { at_cell.push(c) }
+    at_cell.sort()
+    let marks: Vec<Piece> = Vec.with_capacity<Piece>(t.marks.len())
+    for k in 0..t.marks.len() { marks.push(Piece { w: k.to_i64(), ..t.marks[k] }) }
+    marks.sort_by { x, y => if x.col != y.col { x.col.cmp(y.col) } else { x.w.cmp(y.w) } }
+    let last_cell = if at_cell.len() > 0 { at_cell[at_cell.len() - 1] } else { -1 }
+    let last_mark = if marks.len() > 0 { marks[marks.len() - 1].col } else { -1 }
+    let limit = low(high(last_cell, last_mark), o.end)
+    let k: u64 = 0
+    let m: u64 = 0
+    let col: i64 = 0
+    while col <= limit {
+        while k < at_cell.len() && at_cell[k] < col { k += 1 }
+        while m < marks.len() && marks[m].col < col { m += 1 }
+        // Nothing until the next cell or mark but gaps.
+        let next = limit + 1
+        if k < at_cell.len() { next = low(next, at_cell[k]) }
+        if m < marks.len() { next = low(next, marks[m].col) }
+        if next > col {
+            let to = low(low(next, o.end), last_cell + 1)
+            repeat(mut out, t.ink.view_of()[0..t.fill], to - high(col, o.start))?
+            col = next
+            continue
+        }
+        while m < marks.len() && marks[m].col == col {
+            append_ink(mut cx, t, marks[m].a, marks[m].b, mut out, worn, mut style)?
+            m += 1
+        }
+        if col >= o.end {
+            col += 1
+            continue
+        }
+        if k < at_cell.len() && at_cell[k] == col {
+            let c = t.cells.lookup(col) ?? Cell { a: 0, b: 0, w: 1, style: 0 }
+            if worn.some && t.track && !same_style(cx, style, t.styles[c.style]) {
+                if styled(style) { put_str(mut out, RESET) }
+                put_style(cx, mut out, t.styles[c.style])
+                style = t.styles[c.style]
+            }
+            append_ink(mut cx, t, c.a, c.b, mut out, worn, mut style)?
+            col += c.w
+        } else {
+            if o.start <= col && col <= last_cell { repeat(mut out, t.ink.view_of()[0..t.fill], 1)? }
+            col += 1
+        }
+    }
+    let past: u64 = 0
+    while past < marks.len() && marks[past].col <= limit { past += 1 }
+    for j in past..marks.len() { append_ink(mut cx, t, marks[j].a, marks[j].b, mut out, worn, mut style)? }
+    worn.changed = true
+    worn.last = style
+}

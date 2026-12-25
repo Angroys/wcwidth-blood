@@ -1,0 +1,200 @@
+/// Where a line may end (UAX #14).
+namespace wcwidthblood
+
+const BK: u8 = 0
+const CR: u8 = 1
+const LF: u8 = 2
+const CM: u8 = 3
+const NL: u8 = 4
+const WJ: u8 = 6
+const ZW: u8 = 7
+const GL: u8 = 8
+const SP: u8 = 9
+const ZWJ: u8 = 10
+const B2: u8 = 11
+const BA: u8 = 12
+const BB: u8 = 13
+const HY: u8 = 14
+const HH: u8 = 15
+const CB: u8 = 16
+const CL: u8 = 17
+const CP: u8 = 18
+const EX: u8 = 19
+const IN: u8 = 20
+const NS: u8 = 21
+const OP: u8 = 22
+const QU: u8 = 23
+const IS: u8 = 24
+const NU: u8 = 25
+const PO: u8 = 26
+const PR: u8 = 27
+const SY: u8 = 28
+const AK: u8 = 30
+const AL: u8 = 31
+const AP: u8 = 32
+const AS: u8 = 33
+const EB: u8 = 35
+const EM: u8 = 36
+const H2: u8 = 37
+const H3: u8 = 38
+const HL: u8 = 39
+const ID: u8 = 40
+const JL: u8 = 41
+const JV: u8 = 42
+const JT: u8 = 43
+const RI: u8 = 44
+const VF: u8 = 46
+const VI: u8 = 47
+const NO_CLASS: u8 = 99
+/// Set in `Unit14.kind` for a unit that ends with a joiner.
+const JOINS: u8 = 128
+
+priv fn lb(c: u32) -> u8 { ((prop(c) >> 17) & 63).to_u8() }
+
+/// A character with the marks that belong to it.
+@derive(Copy)
+pub struct Unit14 { c: u32, end: u32, kind: u8 }
+
+priv fn kind_at(u: [Unit14], i: u64) -> u8 { if i < u.len() { u[i].kind & 127 } else { NO_CLASS } }
+priv fn has(u: Unit14, bit: u32) -> bool { prop(u.c) & bit != 0 }
+priv fn hard(k: u8) -> bool { k == BK || k == CR || k == LF || k == NL }
+priv fn dotted(u: Unit14) -> bool {
+    let k = u.kind & 127
+    k == AK || k == AS || u.c == 0x25CC
+}
+/// Whether a number runs up to unit `i`.
+priv fn number_before(u: [Unit14], from: u64) -> bool {
+    let i = from
+    while kind_at(u, i) == SY || kind_at(u, i) == IS {
+        if i == 0 { return false }
+        i -= 1
+    }
+    kind_at(u, i) == NU
+}
+/// Whether an opening quote at `i` keeps what follows with it.
+priv fn quote_opens(u: [Unit14], i: u64) -> bool {
+    if u[i].kind & 127 != QU || !has(u[i], P_PI) { return false }
+    if i == 0 { return true }
+    let k = kind_at(u, i - 1)
+    hard(k) || k == OP || k == QU || k == GL || k == SP || k == ZW
+}
+
+/// Between units `i` and `i + 1`: 0 for no break, 1 for a possible one, 2 for one that must be.
+priv fn break_at(u: [Unit14], i: u64, ri_run: u64) -> u64 {
+    let b = u[i].kind & 127
+    let c = u[i + 1].kind & 127
+    if hard(b) { return if b == CR && c == LF { 0 } else { 2 } }
+    if hard(c) || c == SP || c == ZW { return 0 }
+    if b == AL && c == AL { return 0 }
+    // The last unit that is not a space.
+    let j = i
+    let some = true
+    while u[j].kind & 127 == SP {
+        if j == 0 {
+            some = false
+            break
+        }
+        j -= 1
+    }
+    let k = if some { u[j].kind & 127 } else { NO_CLASS }
+    if k == ZW { return 1 }
+    if u[i].kind & JOINS != 0 { return 0 }
+    if b == ID && c == ID { return 1 }
+    if b == WJ || c == WJ || b == GL { return 0 }
+    if c == GL && b != SP && b != HY && b != HH { return 0 }
+    if c == CL || c == CP || c == EX || c == SY { return 0 }
+    if k == OP { return 0 }
+    if some && quote_opens(u, j) { return 0 }
+    let d = kind_at(u, i + 2)
+    if c == QU && has(u[i + 1], P_PF) {
+        if d == NO_CLASS || hard(d) || d == SP || d == GL || d == WJ || d == CL || d == QU || d == CP || d == EX
+            || d == IS || d == SY || d == ZW { return 0 }
+    }
+    if b == SP && c == IS && d == NU { return 1 }
+    if c == IS { return 0 }
+    if c == NS && (k == CL || k == CP) { return 0 }
+    if c == B2 && k == B2 { return 0 }
+    if b == SP { return 1 }
+    if c == QU {
+        if !has(u[i + 1], P_PI) || !has(u[i], P_EA) { return 0 }
+        if i + 2 >= u.len() || !has(u[i + 2], P_EA) { return 0 }
+    }
+    if b == QU {
+        if !has(u[i], P_PF) || !has(u[i + 1], P_EA) { return 0 }
+        if i == 0 || !has(u[i - 1], P_EA) { return 0 }
+    }
+    if c == CB || b == CB { return 1 }
+    let hyphen = b == HY || b == HH
+    if hyphen && (c == AL || c == HL) {
+        if i == 0 { return 0 }
+        let p = kind_at(u, i - 1)
+        if hard(p) || p == SP || p == ZW || p == CB || p == GL { return 0 }
+    }
+    if c == BA || c == HH || c == HY || c == NS || b == BB { return 0 }
+    if hyphen && c != HL && i > 0 && kind_at(u, i - 1) == HL { return 0 }
+    if b == SY && c == HL { return 0 }
+    if c == IN { return 0 }
+    let letter = b == AL || b == HL
+    let letter_next = c == AL || c == HL
+    if (letter && c == NU) || (b == NU && letter_next) { return 0 }
+    if b == PR && (c == ID || c == EB || c == EM) { return 0 }
+    if (b == ID || b == EB || b == EM) && c == PO { return 0 }
+    let money = b == PR || b == PO
+    if (money && letter_next) || (letter && (c == PR || c == PO)) { return 0 }
+    if c == PO || c == PR {
+        if number_before(u, i) { return 0 }
+        if (b == CL || b == CP) && i > 0 && number_before(u, i - 1) { return 0 }
+    }
+    if money && c == OP && (d == NU || (d == IS && kind_at(u, i + 3) == NU)) { return 0 }
+    if c == NU && (money || b == HY || b == IS || number_before(u, i)) { return 0 }
+    if b == JL && (c == JL || c == JV || c == H2 || c == H3) { return 0 }
+    if (b == JV || b == H2) && (c == JV || c == JT) { return 0 }
+    if (b == JT || b == H3) && c == JT { return 0 }
+    if hangul(b) && c == PO { return 0 }
+    if b == PR && hangul(c) { return 0 }
+    if letter && letter_next { return 0 }
+    if b == AP && dotted(u[i + 1]) { return 0 }
+    if dotted(u[i]) && (c == VF || c == VI) { return 0 }
+    if b == VI && i > 0 && dotted(u[i - 1]) && dotted(u[i + 1]) { return 0 }
+    if dotted(u[i]) && dotted(u[i + 1]) && d == VF { return 0 }
+    if b == IS && letter_next { return 0 }
+    if (letter || b == NU) && c == OP && !has(u[i + 1], P_EA) { return 0 }
+    if b == CP && (letter_next || c == NU) { return 0 }
+    if b == RI && c == RI { return if ri_run % 2 == 0 { 1 } else { 0 } }
+    if c == EM && (b == EB || has(u[i], P_PICT_CN)) { return 0 }
+    1
+}
+priv fn hangul(k: u8) -> bool { k == JL || k == JV || k == JT || k == H2 || k == H3 }
+
+/// Adds the places a line may end, twice the index and one more where it must end. Text always ends with one.
+priv fn breaks<T: Unit + std.Copy>(mut out: Vec<u64>, s: Str<T>, hyphens: bool) needs { std.Unsafe } {
+    if s.n == 0 { return }
+    let u: Vec<Unit14> = Vec.with_capacity<Unit14>(s.n)
+    let i: u64 = 0
+    while i < s.n {
+        let c = at(s, i)
+        let k = lb(c)
+        let last = k
+        if k == CM || k == ZWJ { k = AL }
+        i += 1
+        if !hard(k) && k != SP && k != ZW {
+            while i < s.n {
+                let m = lb(at(s, i))
+                if m != CM && m != ZWJ { break }
+                last = m
+                i += 1
+            }
+        }
+        u.push(Unit14 { c, end: i.to_u32(), kind: if last == ZWJ { k | JOINS } else { k } })
+    }
+    let run: u64 = 0
+    let v = u.view_of()
+    for j in 0..v.len() - 1 {
+        let k = v[j].kind & 127
+        run = if k == RI { run + 1 } else { 0 }
+        let r = break_at(v, j, run)
+        if r == 0 || (r == 1 && !hyphens && (k == HY || k == HH)) { continue }
+        out.push(v[j].end.to_u64() * 2 + r - 1)
+    }
+    out.push(s.n * 2)
+}

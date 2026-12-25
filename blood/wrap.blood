@@ -1,0 +1,635 @@
+/// Folding text into lines: the parts of `wrap` that do the work.
+///
+/// All text is in one buffer that only grows, `Fold.ink`; a chunk or a line is a span of it.
+namespace wcwidthblood
+
+/// `width` is -1 until it is measured. `simple` is for printable ASCII, whose width is its length.
+@derive(Copy)
+pub struct Span { a: u64, b: u64, width: i64, simple: bool }
+const NO_SPAN: Span = Span { a: 0, b: 0, width: 0, simple: false }
+
+/// An open hyperlink.
+@derive(Copy)
+pub struct Open { some: bool, params: Span, url: Span, ending: Span }
+
+@derive(Copy)
+pub struct FoldOpts {
+    width: i64, max_lines: i64, limited: bool, drop: bool, break_long: bool, hyphens: bool, unicode: bool, how: Opts,
+    first: Span, rest: Span, mark: Span,
+}
+
+pub struct Fold { ink: Vec<u32>, chunks: Vec<Span>, line: Vec<Span>, lines: Vec<Span>, cx: Cx }
+
+priv fn len(x: Span) -> u64 { x.b - x.a }
+priv fn span(a: u64, b: u64) -> Span { Span { a, b, width: -1, simple: false } }
+/// The text of a span, good until `ink` grows.
+priv fn str_of(f: Fold, x: Span) -> Str<u32> needs { std.Unsafe, Py } { part(whole_of(f.ink), x.a, x.b) }
+priv fn copy(mut f: Fold, x: Span) {
+    for k in x.a..x.b {
+        let c = f.ink[k]
+        f.ink.push(c)
+    }
+}
+priv fn since(f: Fold, a: u64) -> Span { span(a, f.ink.len()) }
+priv fn join(mut f: Fold, x: Span, y: Span) -> Span {
+    if len(x) == 0 { return y }
+    if len(y) == 0 { return x }
+    let a = f.ink.len()
+    copy(mut f, x)
+    copy(mut f, y)
+    since(f, a)
+}
+priv fn top(f: Fold) -> Span { f.chunks[f.chunks.len() - 1] }
+priv fn set_top(mut f: Fold, x: Span) {
+    let i = f.chunks.len() - 1
+    f.chunks[i] = x
+}
+priv fn drop_top(mut f: Fold) { f.chunks.truncate(f.chunks.len() - 1) }
+
+priv fn wide_of(mut f: Fold, o: FoldOpts, x: Span) -> i64 needs { std.Unsafe, Py } fails { Stop } {
+    if x.simple { return len(x).to_i64() }
+    if x.width >= 0 { return x.width }
+    let s = str_of(f, x)
+    let w = columns(mut f.cx, s, o.how)?
+    keep(f)
+    w
+}
+
+/// The visible characters: how many, how many are no spaces, and the last one.
+@derive(Copy)
+pub struct Seen { n: u64, solid: u64, last: u32 }
+priv fn seen(f: Fold, x: Span) -> Seen needs { std.Unsafe, Py } {
+    // A word needs no look at all of it.
+    if x.simple && len(x) > 0 && f.ink[x.a] != 32 { return Seen { n: len(x), solid: 1, last: f.ink[x.b - 1] } }
+    let s = str_of(f, x)
+    let r = Seen { n: 0, solid: 0, last: OUT }
+    let i: u64 = 0
+    while i < s.n {
+        let c = at(s, i)
+        if c == ESC {
+            i = after_seq(s, i)
+            continue
+        }
+        r.n += 1
+        if !is_space(c) { r.solid += 1 }
+        r.last = c
+        i += 1
+    }
+    r
+}
+/// Past the sequence at `i`; a lone ESC counts as one.
+priv fn after_seq<T: Unit + std.Copy>(s: Str<T>, i: u64) -> u64 needs { std.Unsafe } {
+    let e = seq_end(s, i)
+    if e == 0 { i + 1 } else { e }
+}
+
+/// Only the sequences of `x`.
+priv fn sequences_of(mut f: Fold, x: Span) -> Span needs { std.Unsafe, Py } {
+    let a = f.ink.len()
+    let i = x.a
+    while i < x.b {
+        if f.ink[i] != ESC {
+            i += 1
+            continue
+        }
+        let e = x.a + after_seq(str_of(f, x), i - x.a)
+        for k in i..e {
+            let c = f.ink[k]
+            f.ink.push(c)
+        }
+        i = e
+    }
+    since(f, a)
+}
+
+/// Without the spaces at the visible end; the sequences after it stay. Empty when nothing shows but spaces.
+priv fn trimmed(mut f: Fold, x: Span) -> Span needs { std.Unsafe, Py } {
+    // The last run of plain text that holds more than spaces: `from..to`, and where its last solid character is.
+    let s = str_of(f, x)
+    let solid: u64 = 0
+    let to: u64 = 0
+    let i: u64 = 0
+    let open = false
+    while i < s.n {
+        if at(s, i) == ESC {
+            i = after_seq(s, i)
+            open = false
+            continue
+        }
+        if !is_space(at(s, i)) {
+            solid = i + 1
+            open = true
+        }
+        i += 1
+        if open { to = i }
+    }
+    if solid == 0 { return NO_SPAN }
+    let a = f.ink.len()
+    copy(mut f, span(x.a, x.a + solid))
+    let rest = sequences_of(mut f, span(x.a + to, x.b))
+    if len(rest) == 0 { return span(a, a + solid) }
+    since(f, a)
+}
+
+priv fn is_break(f: Fold, x: Span) -> bool {
+    if x.simple || len(x) == 0 || len(x) > 2 { return false }
+    let c = f.ink[x.a]
+    if len(x) == 2 { return c == 13 && f.ink[x.a + 1] == 10 }
+    (c >= 10 && c <= 13) || c == 0x85 || c == 0x2028 || c == 0x2029
+}
+
+/// The link still open after `x`, when `link` was open before.
+priv fn follow(f: Fold, x: Span, link: Open) -> Open needs { std.Unsafe, Py } {
+    let s = str_of(f, x)
+    let r = link
+    let i = find(s, ESC, 0)
+    while i < s.n {
+        let e = after_seq(s, i)
+        if link_at(s, i, e) is .Some(l) {
+            if l.d > l.c {
+                r = Open { some: true, params: span(x.a + l.a, x.a + l.b), url: span(x.a + l.c, x.a + l.d),
+                    ending: span(x.a + l.d, x.a + l.end) }
+            } else if l.a == l.b { r.some = false }
+        }
+        i = find(s, ESC, e)
+    }
+    r
+}
+
+/// Adds `ESC ]8;parameters;address` with its ending.
+priv fn open_link(mut f: Fold, params: Span, url: Span, ending: Span) -> Span {
+    let a = f.ink.len()
+    put_str(mut f.ink, "\u{1b}]8;")
+    copy(mut f, params)
+    f.ink.push(';')
+    copy(mut f, url)
+    copy(mut f, ending)
+    since(f, a)
+}
+
+priv fn has_id(f: Fold, p: Span) -> bool {
+    let i = p.a
+    while i < p.b {
+        if i + 3 <= p.b && f.ink[i] == 'i' && f.ink[i + 1] == 'd' && f.ink[i + 2] == '=' { return true }
+        while i < p.b && f.ink[i] != ':' { i += 1 }
+        i += 1
+    }
+    false
+}
+
+/// `x` with the first `old` in it made `new`.
+priv fn swap(mut f: Fold, x: Span, old: Span, new: Span) -> Span {
+    let i = x.a
+    while i + len(old) <= x.b {
+        let k: u64 = 0
+        while k < len(old) && f.ink[i + k] == f.ink[old.a + k] { k += 1 }
+        if k == len(old) {
+            let a = f.ink.len()
+            copy(mut f, span(x.a, i))
+            copy(mut f, new)
+            copy(mut f, span(i + k, x.b))
+            return since(f, a)
+        }
+        i += 1
+    }
+    x
+}
+
+/// How much of `x` fits in `most` columns.
+priv fn fits(mut f: Fold, o: FoldOpts, x: Span, most: i64) -> u64 needs { std.Unsafe, Py } fails { Stop } {
+    if x.simple { return if most <= 0 { 0 } else if most.to_u64() < len(x) { most.to_u64() } else { len(x) } }
+    let s = str_of(f, x)
+    let i: u64 = 0
+    let w: i64 = 0
+    while i < s.n {
+        if at(s, i) == ESC {
+            let e = seq_end(s, i)
+            if e != 0 {
+                i = e
+                continue
+            }
+        }
+        let e = cluster_end(s, i, s.n)
+        let c = at(s, i)
+        let own = if e == i + 1 && c >= 32 && c < 127 { 1 } else { columns(mut f.cx, part(s, i, e), o.how)? }
+        if w + own > most { break }
+        w += own
+        i = e
+    }
+    keep(f)
+    i
+}
+
+/// Puts the part of the first chunk that fits in the line, or all of it.
+priv fn break_word(mut f: Fold, o: FoldOpts, used: i64, room: i64) needs { std.Unsafe, Py } fails { Stop } {
+    let x = top(f)
+    if !o.break_long {
+        if f.line.len() == 0 {
+            f.line.push(x)
+            drop_top(mut f)
+        }
+        return
+    }
+    let end = fits(mut f, o, x, if room < 1 { 1 } else { room - used })?
+    let s = str_of(f, x)
+    // After the last hyphen that has something but hyphens before it.
+    let hyphen: u64 = 0
+    if o.hyphens {
+        let other = false
+        let i: u64 = 0
+        let cut = part(s, 0, end)
+        // The original looks for the place behind the hyphen in the whole chunk, past any sequence that follows it.
+        let pending = false
+        while i < s.n && (i < end || pending) {
+            let c = at(s, i)
+            if c == ESC {
+                i = if i < end { after_seq(cut, i) } else { after_seq(s, i) }
+                continue
+            }
+            if pending {
+                hyphen = i
+                pending = false
+                if i >= end { break }
+            }
+            if c == '-' { if other { pending = true } } else { other = true }
+            i += 1
+        }
+        if pending { hyphen = s.n }
+    }
+    if hyphen != 0 { end = hyphen } else if f.line.len() == 0 {
+        let blank_part = end == 0
+        if !blank_part && end < s.n { blank_part = wide_of(mut f, o, Span { b: x.a + end, width: -1, ..x })? == 0 }
+        if blank_part {
+            let t = str_of(f, x)
+            end = 0
+            while end < t.n && at(t, end) == ESC && seq_end(t, end) != 0 { end = seq_end(t, end) }
+            if end < t.n { end = cluster_end(t, end, t.n) }
+        }
+    }
+    keep(f)
+    f.line.push(Span { b: x.a + end, width: -1, ..x })
+    set_top(mut f, Span { a: x.a + end, width: -1, ..x })
+}
+
+/// Puts the sequences `x` before what comes next.
+priv fn push_back(mut f: Fold, x: Span) {
+    if len(x) == 0 || f.chunks.len() == 0 { return }
+    let t = top(f)
+    let y = join(mut f, x, t)
+    set_top(mut f, y)
+}
+
+/// Fills `f.lines` from `f.chunks`, whose last is the first. `id` is a Python function that makes a name for a link.
+priv fn fold(mut f: Fold, o: FoldOpts, a: Api, id: u64) needs { std.Unsafe, Py } fails { Stop } {
+    if f.chunks.len() == 0 { return }
+    if o.limited {
+        let i = wide_of(mut f, o, if o.max_lines > 1 { o.rest } else { o.first })?
+        let start = o.mark.a
+        while start < o.mark.b && is_space(f.ink[start]) { start += 1 }
+        if i + wide_of(mut f, o, span(start, o.mark.b))? > o.width { fail Stop { kind: STOP_PLACEHOLDER } }
+    }
+    let link = Open { some: false, params: NO_SPAN, url: NO_SPAN, ending: NO_SPAN }
+    while f.chunks.len() > 0 {
+        while o.unicode && f.chunks.len() > 0 && is_break(f, top(f)) { drop_top(mut f) }
+        if f.chunks.len() == 0 { break }
+        f.line.clear()
+        let used: i64 = 0
+        let indent = if f.lines.len() == 0 { o.first } else { o.rest }
+        let room = o.width - wide_of(mut f, o, indent)?
+        if link.some {
+            let x = open_link(mut f, link.params, link.url, link.ending)
+            push_back(mut f, x)
+        }
+        if o.drop && f.lines.len() > 0 {
+            let v = seen(f, top(f))
+            if v.n > 0 && v.solid == 0 {
+                let x = sequences_of(mut f, top(f))
+                drop_top(mut f)
+                push_back(mut f, x)
+            }
+        }
+        while f.chunks.len() > 0 {
+            let x = top(f)
+            if o.unicode && is_break(f, x) { break }
+            x.width = wide_of(mut f, o, x)?
+            set_top(mut f, x)
+            if used + x.width > room { break }
+            f.line.push(x)
+            drop_top(mut f)
+            used += x.width
+        }
+        if f.chunks.len() > 0 && !(o.unicode && is_break(f, top(f))) && wide_of(mut f, o, top(f))? > room {
+            break_word(mut f, o, used, room)?
+            used = line_width(mut f, o)?
+            while f.chunks.len() > 0 && len(top(f)) == 0 { drop_top(mut f) }
+        }
+        if o.drop && f.line.len() > 0 {
+            let x = f.line[f.line.len() - 1]
+            let v = seen(f, x)
+            if v.n > 0 && v.solid == 0 {
+                used -= wide_of(mut f, o, x)?
+                f.line.truncate(f.line.len() - 1)
+                let y = sequences_of(mut f, x)
+                if len(y) > 0 && f.line.len() > 0 {
+                    let k = f.line.len() - 1
+                    let z = join(mut f, f.line[k], y)
+                    f.line[k] = z
+                } else { push_back(mut f, y) }
+            }
+        }
+        if f.line.len() == 0 { continue }
+        let done = f.chunks.len() == 0 || (o.drop && f.chunks.len() == 1 && seen(f, f.chunks[0]).solid == 0)
+        if o.limited && f.lines.len().to_i64() + 1 >= o.max_lines && !(done && used <= room) {
+            shorten(mut f, o, used, room, indent, link)?
+            return
+        }
+        let x = whole_line(mut f)
+        if o.drop && find(str_of(f, x), ESC, 0) < len(x) && seen(f, f.line[f.line.len() - 1]).solid == 0 {
+            let v = seen(f, x)
+            if v.n > 0 && v.solid == 0 {
+                // The original fails with an IndexError here when nothing follows.
+                let y = sequences_of(mut f, x)
+                push_back(mut f, y)
+                continue
+            }
+            if v.n > 0 && is_space(v.last) { x = trimmed(mut f, x) }
+        }
+        let now = follow(f, x, link)
+        if now.some {
+            let named = has_id(f, now.params)
+            let params = now.params
+            if !named {
+                let from = f.ink.len()
+                put_str(mut f.ink, "id=")
+                let o_id = Py.vcall(a.vcall, id, 0, 0, 0)
+                if o_id == 0 { fail Stop { kind: STOP_PYTHON } }
+                put_text(mut f.ink, text_of(a, o_id))
+                Py.on(a.decref, o_id)
+                if len(now.params) > 0 {
+                    f.ink.push(':')
+                    copy(mut f, now.params)
+                }
+                params = since(f, from)
+            }
+            let shut = open_link(mut f, NO_SPAN, NO_SPAN, now.ending)
+            x = join(mut f, x, shut)
+            if !named {
+                let old = open_link(mut f, now.params, now.url, now.ending)
+                let new = open_link(mut f, params, now.url, now.ending)
+                x = swap(mut f, x, old, new)
+            }
+            link = Open { params, ..now }
+        } else { link.some = false }
+        if o.drop {
+            while x.b > x.a && is_space(f.ink[x.b - 1]) { x.b -= 1 }
+            if len(x) == 0 { continue }
+        }
+        let y = join(mut f, indent, x)
+        f.lines.push(y)
+    }
+}
+
+priv fn whole_line(mut f: Fold) -> Span {
+    let one = f.line[0]
+    // Chunks that still stand side by side need no copy.
+    let side = true
+    for k in 1..f.line.len() {
+        if f.line[k].a != one.b { side = false }
+        one.b = f.line[k].b
+    }
+    if side { return Span { a: f.line[0].a, b: one.b, width: -1, simple: false } }
+    let a = f.ink.len()
+    for k in 0..f.line.len() {
+        let x = f.line[k]
+        copy(mut f, x)
+    }
+    since(f, a)
+}
+priv fn line_width(mut f: Fold, o: FoldOpts) -> i64 needs { std.Unsafe, Py } fails { Stop } {
+    if f.line.len() == 0 { return 0 }
+    if f.line.len() == 1 { return wide_of(mut f, o, f.line[0])? }
+    let x = whole_line(mut f)
+    wide_of(mut f, o, x)?
+}
+
+/// Ends the last line that `max_lines` allows with the placeholder.
+priv fn shorten(mut f: Fold, o: FoldOpts, used0: i64, room: i64, indent: Span, link: Open) needs { std.Unsafe, Py } fails { Stop } {
+    let mark = wide_of(mut f, o, o.mark)?
+    let used = used0
+    while f.line.len() > 0 {
+        let last = f.line[f.line.len() - 1]
+        if seen(f, last).solid > 0 && used + mark <= room {
+            let x = whole_line(mut f)
+            let now = follow(f, x, link)
+            let a = f.ink.len()
+            copy(mut f, indent)
+            copy(mut f, x)
+            if now.some { let _ = open_link(mut f, NO_SPAN, NO_SPAN, now.ending) }
+            copy(mut f, o.mark)
+            f.lines.push(since(f, a))
+            return
+        }
+        used -= wide_of(mut f, o, last)?
+        f.line.truncate(f.line.len() - 1)
+    }
+    if f.lines.len() > 0 {
+        let k = f.lines.len() - 1
+        let before = trimmed(mut f, f.lines[k])
+        if wide_of(mut f, o, before)? + mark <= o.width {
+            let y = join(mut f, before, o.mark)
+            f.lines[k] = y
+            return
+        }
+    }
+    let start = o.mark.a
+    while start < o.mark.b && is_space(f.ink[start]) { start += 1 }
+    let y = join(mut f, indent, span(start, o.mark.b))
+    f.lines.push(y)
+}
+
+// Cutting text into chunks.
+
+/// The text without sequences, with a space where a link starts or ends, and the place each character ends at.
+priv fn without<T: Unit + std.Copy>(s: Str<T>, mut out: Vec<u32>, mut ends: Vec<u32>) needs { std.Unsafe } {
+    out.reserve(s.n)
+    ends.reserve(s.n + 1)
+    let i: u64 = 0
+    let closed = false
+    while i < s.n {
+        let c = at(s, i)
+        if c != ESC {
+            if closed && !is_space(c) {
+                out.push(32)
+                ends.push(i.to_u32())
+            }
+            closed = false
+            out.push(c)
+            i += 1
+            ends.push(i.to_u32())
+            continue
+        }
+        let e = after_seq(s, i)
+        closed = e > i + 5 && same(part(s, i + 1, i + 5), "]8;;") && (at(s, i + 5) == 7
+            || (at(s, i + 5) == ESC && at(s, i + 6) == '\\'))
+        if at(s, i + 1) == ']' && e > i + 1 && !closed && out.len() > 0 && !is_space(out[out.len() - 1]) {
+            out.push(32)
+            ends.push(i.to_u32())
+        }
+        i = e
+    }
+    ends.push(s.n.to_u32())
+}
+
+/// Adds the end of each chunk: a line break apart, and a word apart from the spaces after it.
+priv fn cut<T: Unit + std.Copy>(mut out: Vec<u64>, s: Str<T>, hyphens: bool) needs { std.Unsafe } {
+    let places: Vec<u64> = []
+    breaks(mut places, s, hyphens)
+    let from: u64 = 0
+    for p in places {
+        let end = p / 2
+        if p % 2 == 1 {
+            let mark: u64 = if end >= from + 2 && at(s, end - 1) == 10 && at(s, end - 2) == 13 { 2 } else { 1 }
+            if end - mark > from { out.push(end - mark) }
+        } else {
+            let k = end
+            while k > from && is_space(at(s, k - 1)) { k -= 1 }
+            if k > from && k < end { out.push(k) }
+        }
+        out.push(end)
+        from = end
+    }
+}
+
+/// `split(text, hyphens, chunks)`: the chunks of `text`; or, with `chunks` of the text that `bare` gives, those of
+/// `text` that they stand for.
+@export("wc_split")
+pub fn wc_split(a: Api, args: u64, n: u64, names: u64) -> u64 { provide { std.Unsafe } { provide { Py } {
+    let g = collect(a, args, n, names, 3)
+    let t = text_of(a, g.v[0])
+    if !g.good || t.kind == 0 { return ask_twin(a, args, n, names) }
+    let hyphens = g.v[1] != a.no
+    let ends: Vec<u64> = []
+    let any = if t.kind == 1 { find(narrow(t), ESC, 0) } else if t.kind == 2 { find(middle(t), ESC, 0) }
+        else { find(broad(t), ESC, 0) }
+    let out: Vec<u32> = []
+    let map: Vec<u32> = []
+    if any < t.n || g.v[2] != 0 {
+        if t.kind == 1 { without(narrow(t), mut out, mut map) } else if t.kind == 2 { without(middle(t), mut out, mut map) }
+            else { without(broad(t), mut out, mut map) }
+        if g.v[2] != 0 {
+            let at_char: u64 = 0
+            for i in 0..word(g.v[2], 2) {
+                at_char += word(word(word(g.v[2], 3), i), 2)
+                if at_char > out.len() { return 0 }
+                ends.push(at_char)
+            }
+        } else {
+            cut(mut ends, whole_of(out), hyphens)
+            keep(out)
+        }
+        // Only the last chunk takes the sequences behind it.
+        let last = ends.len()
+        for i in 0..last { ends[i] = if i + 1 == last { t.n } else if ends[i] == 0 { 0 } else { map[ends[i] - 1].to_u64() } }
+    } else if t.kind == 1 { cut(mut ends, narrow(t), hyphens) } else if t.kind == 2 { cut(mut ends, middle(t), hyphens) }
+        else { cut(mut ends, broad(t), hyphens) }
+    if ends.len() == 0 && t.n > 0 { ends.push(t.n) }
+    let count: u64 = 0
+    let from: u64 = 0
+    for e in ends {
+        if e != from { count += 1 }
+        from = e
+    }
+    let l = list_of(a, count)
+    if l == 0 { return 0 }
+    from = 0
+    let i: u64 = 0
+    for e in ends {
+        if e == from { continue }
+        if !set_item(l, a.list_set, i, Py.substring(a.substring, g.v[0], from, e)) {
+            Py.on(a.decref, l)
+            return 0
+        }
+        i += 1
+        from = e
+    }
+    l
+} } }
+
+/// `bare(text)`: the text without sequences that the ASCII way of breaking lines sees.
+@export("wc_bare")
+pub fn wc_bare(a: Api, args: u64, n: u64, names: u64) -> u64 { provide { std.Unsafe } { provide { Py } {
+    let g = collect(a, args, n, names, 1)
+    let t = text_of(a, g.v[0])
+    if !g.good || t.kind == 0 { return ask_twin(a, args, n, names) }
+    let out: Vec<u32> = []
+    let map: Vec<u32> = []
+    if t.kind == 1 { without(narrow(t), mut out, mut map) } else if t.kind == 2 { without(middle(t), mut out, mut map) }
+        else { without(broad(t), mut out, mut map) }
+    text_out(a, out.view_of())
+} } }
+
+priv fn take(a: Api, mut f: Fold, o: u64, mut good: bool) -> Span needs { std.Unsafe } {
+    let t = text_of(a, o)
+    if t.kind == 0 { good = false }
+    let from = f.ink.len()
+    put_text(mut f.ink, t)
+    let x = since(f, from)
+    x.simple = is_plain(t)
+    x
+}
+
+/// `fold(chunks, settings)`: the lines. The settings are a tuple; see `textwrap.py`.
+@export("wc_fold")
+pub fn wc_fold(a: Api, args: u64, n: u64, names: u64) -> u64 { provide { std.Unsafe } { provide { Py } {
+    let g = collect(a, args, n, names, 2)
+    if !g.good || g.v[1] == 0 || word(g.v[0], 1) != a.t_list || word(g.v[1], 1) != a.t_tuple || word(g.v[1], 2) != 14 {
+        return ask_twin(a, args, n, names)
+    }
+    let set = g.v[1] + 24
+    let good = true
+    let f = Fold { ink: [], chunks: [], line: [], lines: [], cx: new_cx(a.digit) }
+    let o = FoldOpts {
+        width: read_int(a, word(set, 0), 0, mut good),
+        limited: word(set, 1) != a.none,
+        max_lines: if word(set, 1) == a.none { 0 } else { read_int(a, word(set, 1), 0, mut good) },
+        first: take(a, mut f, word(set, 2), mut good),
+        rest: take(a, mut f, word(set, 3), mut good),
+        mark: take(a, mut f, word(set, 4), mut good),
+        drop: word(set, 5) == a.yes, break_long: word(set, 6) == a.yes, hyphens: word(set, 7) == a.yes,
+        unicode: word(set, 8) == a.yes,
+        how: Opts {
+            mode: if word(set, 9) == a.parse { M_PARSE } else if word(set, 9) == a.strict { M_STRICT }
+                else if word(set, 9) == a.ignore { M_IGNORE } else { M_OTHER },
+            tab: read_int(a, word(set, 10), 8, mut good), wide: word(set, 11) == a.two,
+            term: read_term(a, word(set, 12), mut good),
+        },
+    }
+    let count = word(g.v[0], 2)
+    let size: u64 = 0
+    for i in 0..count {
+        let t = text_of(a, word(word(g.v[0], 3), i))
+        if t.kind == 0 { good = false }
+        size += t.n
+    }
+    if !good { return ask_twin(a, args, n, names) }
+    f.ink.reserve(size)
+    f.chunks.reserve(count)
+    for i in 0..count {
+        let x = take(a, mut f, word(word(g.v[0], 3), i), mut good)
+        f.chunks.push(x)
+    }
+    f.chunks.reverse()
+    try { fold(mut f, o, a, word(set, 13))? } catch {
+        Stop { kind } => return if kind == STOP_PYTHON { 0 } else { raise(a, f.cx, kind) }
+    }
+    let l = list_of(a, f.lines.len())
+    if l == 0 { return 0 }
+    for i in 0..f.lines.len() {
+        let x = f.lines[i]
+        if !set_item(l, a.list_set, i, text_out(a, f.ink.view_of()[x.a..x.b])) {
+            Py.on(a.decref, l)
+            return 0
+        }
+    }
+    l
+} } }
