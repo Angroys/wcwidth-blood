@@ -1,14 +1,14 @@
-# wcwidth-blood
+# wcwidth-blood: a wcwidth alternative in Blood for Python terminal text width
 
-[wcwidth](https://github.com/jquast/wcwidth) 0.9.6 rewritten in the [Blood](https://github.com/anomalyco/blood)
-language: how many columns text takes in a terminal, and cutting, padding and folding text by columns. The names,
-arguments, defaults, results and errors are those of the original, by Jeff Quast and others (MIT, see `LICENSE`).
+wcwidth-blood is an independent rewrite of [wcwidth](https://github.com/jquast/wcwidth) 0.9.6 in the [Blood](https://github.com/anomalyco/blood) language that measures terminal column widths and cuts, pads, and folds text by columns. It gives Python users on Apple silicon Macs a drop-in module with the names, arguments, defaults, results, and errors of the original by Jeff Quast and others (MIT, see `LICENSE`). It is not affiliated with the original project and runs only on macOS 15 or later with Apple silicon, with no pure-Python fallback.
 
 ```python
 from wcwidth_blood import wcswidth, width, wrap
 wcswidth("コンニチハ")            # 10
 width("\x1b[31mred\x1b[0m")       # 3
 ```
+
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Install
 
@@ -74,3 +74,17 @@ extension. Full list in `bench.txt`.
 In the original `wrap` is Python code; the other rows are C. The shortest calls are slower here; the guard that a
 Blood function sets up on each call, to turn a trap into an exit, is a likely part of that. Peak memory of a process that imports the package and uses it on 100,000
 characters: 52 MB with the original, 32 MB with this one.
+
+## Questions
+
+### Can wcwidth-blood replace wcwidth in existing Python projects?
+
+It works as a drop-in module for `import wcwidth` on Apple silicon Macs running macOS 15 or later, where 2,028 of the original tests pass and 7 fail on the switch between C and Python code. It cannot replace wcwidth on Linux, Windows, PyPy, free-threaded Python, or code that relies on `WCWIDTH_PYTHON=1`, because those raise `ImportError` or have no pure-Python fallback. There are also edge-case differences in `clip` size limits, escape sequence numbers past 10**17, `wrap`, and some wrong-type error messages.
+
+### How do I switch back to the original wcwidth after installing wcwidth-blood?
+
+Set `BLOOD_OFF=wcwidth` in your environment to use the original wcwidth for one run if it is installed. Run `pip uninstall wcwidth-blood` to bring the original package back.
+
+### How fast is wcwidth-blood compared to wcwidth?
+
+In benchmarks measured by this project on Python 3.13 with an Apple silicon Mac, `wrap` on 100,000 characters took 7.96 ms compared to 60.9 ms for wcwidth, and `wcswidth` on 100,000 Japanese characters took 0.198 ms compared to 0.434 ms. Shorter or uncached calls can be slower here: `wcswidth` on 11 ASCII characters took 0.000065 ms versus 0.000052 ms, and `iter_graphemes` on 100,000 characters took 2.19 ms versus 1.54 ms. Peak memory on 100,000 characters measured by this project was 32 MB compared to 52 MB for the original.
